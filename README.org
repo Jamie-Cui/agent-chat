@@ -50,13 +50,10 @@ Agent Chat. These are setup commands; keep them out of the normal init file.
 
 ** Optional integrations
 
-- ~consult-agent-chat~ requires Consult and Perspective.
+- ~consult-agent-chat~ requires Consult. The current-perspective picker also
+  requires Perspective; the global picker works without it.
 - ~agent-chat-mode-line~ requires Perspective; enable
   ~agent-chat-mode-line-mode~ explicitly.
-- ~agent-chat-popwin~ requires Popwin. Call ~agent-chat-popwin-setup~ to
-  install its layout and buffer-identity hooks, then configure your desired
-  popup dimensions. Workspace integrations call ~agent-chat-popwin-close-frame~
-  before saving the old layout; timer and context handling stay in the adapter.
 - Evil, Embark, Org asynchronous formula preview and Mermaid rendering are
   optional. The core conversation UI works without them.
 - ~editor-context~ captures source selections for drafts and clipboard callers.
@@ -66,21 +63,54 @@ Agent Chat. These are setup commands; keep them out of the normal init file.
 A conversation opens as two native windows: read-only messages above an
 editable draft. They form an atomic window group. Use normal Emacs window
 commands to navigate, hide or maximize the pair; hiding retains the session
-and draft. Popwin placement and additional window keys belong to your config.
+and draft. Window placement and additional window keys belong to your config.
 Creating a conversation from either pane reuses the pair while the previous
-conversation continues in the background.
+conversation continues in the background. Killing either conversation buffer
+closes the session and replaces each visible pair with one ordinary window.
+It shows the last non-conversation buffer in the draft window's history,
+falling back to ~*scratch*~. Cancelling a close keeps the pair and its draft.
 
 Integrations use ~agent-chat-owner~ to identify a conversation from either pane,
 including hidden buffers. Display-rule matching does not define ownership.
 The ~agent-chat-view~ module owns pairing, atomic groups and dedication:
 ~agent-chat-view-show~ displays or switches a session in a chosen window;
 ~agent-chat-view-replace~ releases the pair to show an ordinary buffer in the
-chosen pane; ~agent-chat-view-hide~ hides the pair. Show and replace restore
-the complete prior layout on failure. These operations preserve session data,
-connections and drafts. Callers choose placement without editing window metadata.
+chosen pane; ~agent-chat-view-hide~ hides the pair.
+~agent-chat-view-window~ maps either pane to its draft window for view ordering.
+~agent-chat-view-swap~ exchanges complete views, including cursor and reading
+positions. Show, replace and swap restore the complete prior layout on failure.
+These operations preserve session data, connections and drafts. Callers choose
+placement without editing window metadata. Window-exchange integrations should
+use the view API; exchanging individual panes bypasses the display action.
 
-Consult (~M-x consult-agent-chat-buffer~) lists one entry per conversation and previews both panes.
-Its columns show the buffer name, session title and status.  Missing titles
+To reuse a visible conversation area, add ~agent-chat-display-buffer~ as a
+display action. It first reuses the target conversation's window on the
+selected frame, then another visible conversation's window. If neither exists,
+it creates a view using ~display-buffer-in-direction~ and your action alist.
+For example, this rule opens new views on the right at half the frame width:
+
+#+begin_src emacs-lisp
+(add-to-list 'display-buffer-alist
+             '((derived-mode . agent-chat-mode)
+               agent-chat-display-buffer
+               (direction . right)
+               (window . root)
+               (window-width . 0.5)))
+#+end_src
+
+The package does not install this rule. Placement options apply when creating
+a view; reusing one preserves its position and size. ~display-buffer~ keeps
+focus unchanged, while ~pop-to-buffer~ selects the conversation's draft window.
+
+Consult (~M-x consult-agent-chat-buffer~) lists conversations in the current
+perspective and previews both panes. ~M-x consult-agent-chat-buffer-all~ lists
+all live conversations, including those outside any perspective, in most
+recently used order. Both commands show one entry per conversation.
+Both pickers reuse a native conversation view even without a display rule;
+when no view exists, they open one below the frame's main window. Your
+~display-buffer-alist~ rules take precedence for previews and final selection.
+Cancelling restores the original layout, focus and reading positions.
+Their columns show the buffer name, session title and status.  Missing titles
 show as Untitled; long titles are abbreviated.  Status shares the header's
 running, approval, connection and queue information.
 
@@ -114,13 +144,29 @@ refresh until selection ends, so copying remains stable.
 
 With Evil enabled, normal-state ~RET~ sends or queues the draft and
 insert-state ~RET~ adds a newline. Use ~M-x agent-chat-submit~ to submit from any editing setup.  Message ~RET~ activates the link or control at point.  ~?~ opens
-conversation actions, and ~C-c C-c~ interrupts from either pane.  ~C-g~ first
-leaves an Evil editing state; in normal state it can dismiss the Popwin panel.
+conversation actions, and ~C-c C-c~ interrupts from either pane.  ~C-g~
+returns Evil editing states to normal; use normal window commands to hide the view.
 Conversation commands also work through ~M-x~ from either pane.  Settings,
 permissions, interruption, reconnect, queue controls and ~revert-buffer~ resolve
 the owning conversation without moving the reading cursor.  Inserting a file,
 skill or clipboard image selects the draft at its saved insertion point.
 Menus retain their originating session and reject actions after it reconnects.
+
+The ~?~ menu groups actions into Conversation, Sessions, Input queue,
+Settings / connection, and Permissions.  ~m~ chooses a model and then offers
+its reasoning effort; ~o~ opens all advertised settings.  The menu shows the
+current model, backend permission mode, frontend bypass state, pending approval
+count and queued prompt count.  Settings stay visible but disabled while a
+turn runs or no choices are available.  Queue resume is enabled only for a
+paused, nonempty queue on a ready connection.  Authentication appears only
+when applicable.
+
+Use ~l~ for saved sessions, including entering a session ID; the duplicate
+~s~ entry has been removed.  ~Q~ opens the input queue, where ~d~ withdraws,
+~e~ edits, ~s~ steers, ~r~ resumes and ~c~ clears pending prompts.  Clearing
+the queue is no longer a main-menu action.  Native window commands still
+move between messages and the draft; ~agent-chat-browse-history~ and
+~agent-chat-focus-prompt~ remain available through ~M-x~.
 
 The queue's Edit action (or ~e~ in the queue list) takes a pending message,
 including its image attachments, back into the main prompt and focuses it.
@@ -173,7 +219,8 @@ restore them.
 Tests and profiling tools live in ~test/~ and ~tools/~. They do not read
 dotfiles or require a personal init file. Install runtime dependencies first;
 the full suite also uses Evil, Consult, Perspective, Marginalia and Corfu.
-Formula and GUI tests skip when their optional runtime support is unavailable.
+Formula adapter tests mock Org's optional preview interface. Real formula
+rendering and GUI tests skip when their runtime support is unavailable.
 A separate subprocess checks loading and byte compilation with only the runtime
 dependencies, without Consult, Perspective, Popwin or asynchronous Org preview.
 
@@ -188,6 +235,21 @@ make test EXTRA_LOAD_PATH=/path/to/codex-acp.el
 Set ~EMACS~ to an executable and ~ELPA_DIR~ to an installed package directory
 when they differ from the defaults. Compilation leaves the source tree clean.
 ~M-x agent-chat-run-tests~ runs the Agent Chat suites from a source checkout.
+
+[[file:.github/workflows/test.yml][GitHub Actions]] runs compilation, package lint and ERT on Emacs 30.1 for
+pushes and pull requests, and supports manual or reusable workflow calls.
+It installs archive dependencies and the Ecss, Ebox and codex-acp source
+dependencies into an isolated package directory. Runtime minimum versions come
+from ~agent-chat.el~; source dependencies track their upstream default branches.
+GUI and optional renderer tests retain their normal environment checks.
+
+To reproduce the dependency setup and checks locally (requires network access):
+
+#+begin_src sh
+export ELPA_DIR="$PWD/.build/ci-elpa"
+emacs -Q --batch -l tools/ci-install-deps.el
+make compile lint test
+#+end_src
 
 ~recipes/agent-chat~ is a draft MELPA recipe. Submit codex-acp and any missing
 dependencies first. Packaging checks are preparation for maintainer review;

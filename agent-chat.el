@@ -37,7 +37,7 @@
 ;; Messages follow output only at the bottom; active selections defer refresh.
 ;; Normal RET sends; insert RET adds a newline.
 ;; C-c C-c interrupts, and ? (normal) / C-c ? opens the native transient.
-;; C-g returns Evil editing states to normal; another C-g can dismiss popwin.
+;; C-g returns Evil editing states to normal.
 ;; C-c RET selects an advertised setting, including legacy models and modes.
 ;; Choosing a model then offers its advertised reasoning effort, when available.
 ;; /permissions selects a permission mode in a Transient popup; C-c C-p or
@@ -45,12 +45,12 @@
 ;; while their Agent Chat window is selected, the editor is idle, and no other menu or
 ;; minibuffer is active.  Requests appear in arrival order within each session;
 ;; q or switching away defers without deciding.  C-c C-p reopens deferred ones.
-;; Approvals show directory/command details above Respond, Queue and Inspect
+;; Approvals show directory/command details above Respond, Requests and Inspect
 ;; columns: y allows once, a allows longer when offered, d rejects, p/N move
 ;; between requests, v opens full details, and x explicitly cancels a request.
 ;; The header shows the advertised permission mode and pending approval count.
-;; Pending approvals, including directory grants, share one C-c C-p reminder
-;; below the messages.  Responses and details live in the approval popup.
+;; Pending approvals stay out of the messages; the header tooltip shows
+;; C-c C-p to reopen them.  Responses and details live in the approval popup.
 ;; Granted approvals join the collapsible process summary; rejected and
 ;; cancelled requests remain visible outside it.  Full history is retained.
 ;; ! in an approval or ? menu toggles session bypass, after confirmation when
@@ -177,7 +177,8 @@ compilation disables shell escape.  No packages are installed automatically."
   :group 'agent-chat)
 
 (defcustom agent-chat-render-mermaid t
-  "Preview complete Mermaid fences using the locally installed mmdc.
+  "Preview complete Mermaid fences as SVG using the locally installed mmdc.
+Emacs needs SVG image support.  RET or Embark opens a zoomable image buffer.
 Render asynchronously and cache images.  Missing tools or rendering failures
 leave code visible; `revert-buffer' retries failures.  Copying a preview
 restores its fenced source.  No packages are installed automatically."
@@ -743,20 +744,24 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
 (defvar agent-chat--mermaid-running nil)
 
 (defun agent-chat--mermaid-safe-p (body)
-  "Accept bounded diagram BODY without embedded configuration or resources."
+  "Accept bounded diagram BODY without embedded configuration or resources.
+Allow attribute-free HTML line breaks used in ordinary Mermaid labels."
   (let ((case-fold-search t))
     (and (< (length body) 12000)
          (not (string-match-p
                (concat "\\`[ \t\n]*---\\|%%[ \t]*{\\|<[!a-z/]"
                        "\\|[a-z][a-z0-9+.-]*:[/\\\\]\\|//"
                        "\\|\\_<\\(?:url\\|img\\|image\\|href\\|src\\)[ \t]*[:(=]"
-                       "\\|[\0-\10\13-\37]") body)))))
+                       "\\|[\0-\10\13-\37]")
+               ;; Ignore only plain line breaks during validation; mmdc and
+               ;; source copying still receive the original diagram.
+               (replace-regexp-in-string "<br[ \t]*/?>" "" body t t))))))
 
-(defun agent-chat--mermaid-finish (entry png &optional failure)
-  "Finish ENTRY with PNG or FAILURE and release its local resources."
+(defun agent-chat--mermaid-finish (entry svg &optional failure)
+  "Finish ENTRY with SVG or FAILURE and release its local resources."
   (unless (memq (plist-get entry :status) '(ready failed))
-    (setf (plist-get entry :status) (if png 'ready 'failed)
-          (plist-get entry :png) png
+    (setf (plist-get entry :status) (if svg 'ready 'failed)
+          (plist-get entry :svg) svg
           (plist-get entry :error) failure)
     (when-let* ((timer (plist-get entry :timer))) (cancel-timer timer))
     (when-let* ((process (plist-get entry :process)))
@@ -799,7 +804,7 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
                   (make-process
                    :name "agent-chat-mermaid" :buffer nil :noquery t :connection-type 'pipe
                    :command (list (plist-get entry :program) "-i" "diagram.mmd"
-                                  "-o" "diagram.png" "-c" "config.json"
+                                  "-o" "diagram.svg" "-c" "config.json"
                                   "-p" "browser.json" "-b" "white" "-q")
                    :sentinel
                    (lambda (process _event)
@@ -808,11 +813,11 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
                        ;; The process boundary retains a reason and literal code
                        ;; on failure rather than interrupting the conversation.
                        (condition-case err
-                           (let ((file (expand-file-name "diagram.png" directory)))
+                           (let ((file (expand-file-name "diagram.svg" directory)))
                              (unless (and (= (process-exit-status process) 0)
                                           (file-exists-p file)
                                           (< (file-attribute-size (file-attributes file)) 4000000))
-                               (error "mmdc failed or produced no bounded PNG"))
+                               (error "mmdc failed or produced no bounded SVG"))
                              (agent-chat--mermaid-finish
                               entry (with-temp-buffer
                                       (set-buffer-multibyte nil)
@@ -831,7 +836,7 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
                              (executable-find "mmdc"))))
         (setq entry (list :body body :program program :status 'queued
                           :buffers nil :directory nil :process nil :timer nil
-                          :png nil :error nil))
+                          :svg nil :error nil))
         (puthash body entry agent-chat--mermaid-cache)
         (setq agent-chat--mermaid-queue
               (nconc agent-chat--mermaid-queue (list entry)))
@@ -839,9 +844,9 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
     (when entry (cl-pushnew (current-buffer) (plist-get entry :buffers)))
     entry))
 
-(defun agent-chat--mermaid-image-text (source png window)
-  "Display SOURCE as a PNG diagram fitted to WINDOW and split into native rows."
-  (let* ((image (create-image png 'png t :scale 1 :ascent 'center :margin 0))
+(defun agent-chat--mermaid-image-text (source svg window)
+  "Display SOURCE as a SVG diagram fitted to WINDOW and split into native rows."
+  (let* ((image (create-image svg 'svg t :scale 1 :ascent 'center :margin 0))
          (font-height (window-font-height window))
          (size (image-size image t (window-frame window)))
          (scale (min (/ (float font-height) 24)
@@ -869,7 +874,10 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
       ;; Preserve native newline metrics, as in `insert-sliced-image'.
       (add-text-properties
        (point-min) (point-max)
-       (list 'line-height t 'help-echo source 'agent-chat-math-source reference))
+       (list 'line-height t
+             'help-echo "Mermaid diagram: RET or Embark opens a zoomable preview"
+             'agent-chat-math-source reference
+             'agent-chat-preview-data svg))
       (buffer-substring (point-min) (1- (point-max))))))
 
 (defun agent-chat--mermaid-render (body)
@@ -877,13 +885,13 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
   (when (and agent-chat-render-mermaid
              (window-live-p agent-chat--math-window)
              (display-graphic-p (window-frame agent-chat--math-window))
-             (image-type-available-p 'png))
+             (image-type-available-p 'svg))
     (let ((entry (agent-chat--mermaid-request body)))
       (when (eq (plist-get entry :status) 'ready)
         (condition-case err
             (agent-chat--mermaid-image-text
              (concat "```mermaid\n" body "\n```")
-             (plist-get entry :png) agent-chat--math-window)
+             (plist-get entry :svg) agent-chat--math-window)
           (error
            (setf (plist-get entry :status) 'failed
                  (plist-get entry :error) (error-message-string err))
@@ -1011,7 +1019,7 @@ This only parses text; it never visits files or fetches URLs while rendering."
           (when-let* ((column (plist-get destination :column)))
             (move-to-column (max 0 (1- column)))))))))
 
-;;;; Optional Embark targets for rendered links
+;;;; Optional Embark targets for rendered links and images
 
 (defvar embark-target-finders)
 (defvar embark-keymap-alist)
@@ -1032,6 +1040,21 @@ path, without a line suffix that file actions could mistake for a filename."
             `(url ,url ,start . ,end)
           `(agent-chat-file-link ,(plist-get destination :file) ,start . ,end))))))
 
+(defun agent-chat--embark-target-image ()
+  "Find a displayed image at point, letting active regions take precedence."
+  (when (and (derived-mode-p 'agent-chat-mode 'agent-chat-history-mode)
+             (not (use-region-p)))
+    (when-let* ((property (cond ((get-text-property (point) 'agent-chat-preview-data)
+                                'agent-chat-preview-data)
+                               ((get-text-property (point) 'agent-chat-image)
+                                'agent-chat-image))))
+      (let ((start (previous-single-property-change
+                    (1+ (point)) property nil (point-min)))
+            (end (next-single-property-change (point) property nil (point-max))))
+        `(agent-chat-image ,(if (eq property 'agent-chat-preview-data)
+                               "Mermaid diagram" "Image attachment")
+                           ,start . ,end)))))
+
 (defun agent-chat-visit-file-reference (file)
   "Visit FILE, retaining the current rendered reference's line and column.
 As an Embark action, other file operations still receive just the file path.
@@ -1049,18 +1072,27 @@ Outside the source link, such as in an Embark collection, visit FILE normally."
     map)
   "Default action for file references; other actions come from Embark.")
 
+(defvar agent-chat--embark-image-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'agent-chat-preview-image)
+    map)
+  "Open the image at point in a native, zoomable preview.")
+
 (defun agent-chat--enable-embark ()
-  "Recognize links locally when optional Embark is already loaded."
+  "Recognize links and images locally when optional Embark is loaded."
   (when (featurep 'embark)
-    (add-hook 'embark-target-finders #'agent-chat--embark-target-link nil t)))
+    (add-hook 'embark-target-finders #'agent-chat--embark-target-link nil t)
+    (add-hook 'embark-target-finders #'agent-chat--embark-target-image nil t)))
 
 (with-eval-after-load 'embark
   (add-to-list 'embark-keymap-alist
                '(agent-chat-file-link agent-chat--embark-file-link-map embark-file-map))
+  (add-to-list 'embark-keymap-alist
+               '(agent-chat-image . agent-chat--embark-image-map))
   ;; Also support loading Embark for the first time from an existing session.
   (dolist (buffer (buffer-list))
     (with-current-buffer buffer
-      (when (derived-mode-p 'agent-chat-history-mode)
+      (when (derived-mode-p 'agent-chat-mode 'agent-chat-history-mode)
         (agent-chat--enable-embark)))))
 
 (defvar agent-chat--markdown-width nil
@@ -1360,14 +1392,6 @@ are accepted and their contents remain literal.  This is not full CommonMark."
   (and (eq (plist-get entry :role) 'permission)
        (not (plist-get entry :resolved))))
 
-(defun agent-chat--permission-reminder (count)
-  "Format the shared in-buffer reminder for COUNT pending permissions."
-  (concat (propertize (if (= count 1) "Permission pending"
-                       (format "%d permissions pending" count))
-                     'face 'warning)
-          " — press " (propertize "C-c C-p" 'face 'help-key-binding)
-          " to reopen the permission menu"))
-
 (defun agent-chat--permission-approved-p (entry)
   "Whether ENTRY records an explicitly advertised allow decision.
 Use the recorded option kinds, not the current bypass setting, so existing
@@ -1425,15 +1449,14 @@ history folds correctly without guessing whether a decision was automatic."
 
 (defun agent-chat--transcript (state &optional full)
   "Format STATE, grouping consecutive tools, thoughts and granted approvals.
-Pending approvals share one reminder at the end.
+Pending approvals are omitted from the displayed transcript.
 FULL includes every detail without grouping for copying and searching."
-  (let ((entries (agent-chat--state-history state)) (index 0) (pending 0) parts)
+  (let ((entries (agent-chat--state-history state)) (index 0) parts)
     (while entries
       (cond
        ((and (not full) (agent-chat--permission-entry-pending-p (car entries)))
         (pop entries)
-        (cl-incf index)
-        (cl-incf pending))
+        (cl-incf index))
        ((and (not full) (agent-chat--process-entry-p (car entries)))
         (let ((start index) group)
           (while (and entries (agent-chat--process-entry-p (car entries)))
@@ -1443,8 +1466,6 @@ FULL includes every detail without grouping for copying and searching."
        (t
         (push (agent-chat--format-entry (pop entries) index full) parts)
         (cl-incf index))))
-    (when (> pending 0)
-      (push (agent-chat--permission-reminder pending) parts))
     ;; Message spacing belongs to this join.  An agent's final newline must
     ;; not add a second blank row before the next message or process group.
     ;; Trim only trailing blank lines in the presentation, retaining source,
@@ -1632,7 +1653,7 @@ FORCE also displays a reused, previously cancelled conversation."
          "open ? a to authenticate")
         ((memq phase '(connecting selecting authenticating))
          "wait for the current connection or session selection to finish")
-        (t "open ? s to choose a saved session or ? r to start a new session"))))))
+        (t "open ? l to choose a saved session or ? r to start a new session"))))))
 
 (defun agent-chat--request (session request success &optional failure timeout)
   "Send REQUEST on SESSION; invoke SUCCESS or FAILURE exactly once.
@@ -2282,10 +2303,12 @@ Only a still-pending request and an exact agent-supplied option are accepted."
     (or (agent-chat--config-label session "model")
         (map-elt (agent-chat--session-model session) 'currentModelId))))
 
-(defun agent-chat--permission-mode-label (session)
-  "Return SESSION's effective permission label, or nil if unavailable."
+(defun agent-chat--permission-mode-label (session &optional backend-only)
+  "Return SESSION's effective permission label, or nil if unavailable.
+With BACKEND-ONLY, show the agent's mode independently of frontend bypass."
   (when session
-    (or (when (agent-chat--permission-bypass-p session) "Bypass (session)")
+    (or (when (and (not backend-only) (agent-chat--permission-bypass-p session))
+          "Bypass (session)")
         (agent-chat--config-label session "mode")
         (let* ((modes (agent-chat--session-mode session))
                (id (map-elt modes 'currentModeId))
@@ -2339,8 +2362,10 @@ execution; the draft header displays the pending queue."
      (let ((session agent-chat--session))
        (cond
         ((and session (agent-chat--session-permissions session))
-         (label "?" (format "Approval %d" (length (agent-chat--session-permissions session)))
-                '(warning bold)))
+         (propertize
+          (label "?" (format "Approval %d" (length (agent-chat--session-permissions session)))
+                 '(warning bold))
+          'help-echo "Press C-c C-p to reopen the permission menu"))
         ((and session (agent-chat--session-cancelling session))
          (label "■" "Cancelling" '(warning bold)))
         ((and session (not (eq (agent-chat--session-phase session) 'ready)))
@@ -2567,14 +2592,20 @@ Neither path creates a temporary file."
       (yank-media))))
 
 (defun agent-chat-preview-image ()
-  "Open the attachment at point in an image buffer, without writing a file."
+  "Open the image at point in a zoomable buffer, without writing a file.
+Supports attachments and rendered Mermaid diagrams.
+Use C-+ or C-= to enlarge and C-- to shrink."
   (interactive)
   (unless (display-images-p) (user-error "This display cannot preview images"))
-  (let ((image (or (get-text-property (point) 'agent-chat-image)
-                   (and (> (point) (point-min))
-                        (get-text-property (1- (point)) 'agent-chat-image)))))
-    (unless image (user-error "No image attachment at point"))
-    (let ((data (acp-image-data image))
+  (let* ((position (if (or (get-text-property (point) 'agent-chat-preview-data)
+                          (get-text-property (point) 'agent-chat-image)
+                          (= (point) (point-min)))
+                      (point)
+                    (1- (point))))
+         (diagram (get-text-property position 'agent-chat-preview-data))
+         (image (get-text-property position 'agent-chat-image)))
+    (unless (or diagram image) (user-error "No image at point"))
+    (let ((data (or diagram (acp-image-data image)))
           (buffer (generate-new-buffer "*Agent image*")) ready)
       (unwind-protect
           (progn
@@ -2582,6 +2613,12 @@ Neither path creates a temporary file."
               (set-buffer-multibyte nil)
               (insert data)
               (image-mode)
+              (goto-char (point-min))
+              ;; Keep zoom aliases local to this preview, including Evil.
+              (use-local-map (copy-keymap (current-local-map)))
+              (local-set-key (kbd "C-+") #'image-increase-size)
+              (local-set-key (kbd "C-=") #'image-increase-size)
+              (local-set-key (kbd "C--") #'image-decrease-size)
               (setq buffer-read-only t)
               (set-buffer-modified-p nil))
             (setq ready t)
@@ -2598,6 +2635,7 @@ Neither path creates a temporary file."
     (define-key map (kbd "C-c ?") #'agent-chat-help)
     (define-key map (kbd "C-c C-c") #'agent-chat-interrupt)
     (define-key map (kbd "C-c C-p") #'agent-chat-permissions)
+    (define-key map (kbd "C-c C-v") #'agent-chat-preview-image)
     map))
 
 (defvar agent-chat--reading-control-map
@@ -2654,6 +2692,7 @@ Neither path creates a temporary file."
   "Edit this conversation's draft in its native lower window."
   (buffer-enable-undo)
   (agent-chat--enable-images)
+  (agent-chat--enable-embark)
   (agent-chat--install-copy-filter)
   (setq-local revert-buffer-function #'agent-chat-revert-buffer
               truncate-lines nil
@@ -2727,6 +2766,24 @@ buffer or a view whose owner has been killed has no owner."
                             agent-chat--queue-owner))))
           (and (buffer-live-p owner)
                (with-current-buffer owner (derived-mode-p 'agent-chat-mode)) owner))))))
+
+(defun agent-chat-display-buffer (buffer alist)
+  "Display conversation BUFFER using action ALIST, returning its draft window.
+Reuse BUFFER's window on the selected frame, then another conversation's
+window.  Otherwise call `display-buffer-in-direction' with ALIST, which
+specifies the direction, reference window and size for the new view.
+Leave selection unchanged; the caller decides whether to focus it.
+Use this optional action in `display-buffer-alist' to reuse native views."
+  (let ((window
+         (or (get-buffer-window buffer (selected-frame))
+             (cl-find-if
+              (lambda (window)
+                (let ((shown (window-buffer window)))
+                  (eq shown (agent-chat-owner shown))))
+              (window-list nil 'no-minibuffer))
+             (display-buffer-in-direction buffer alist))))
+    (when window
+      (agent-chat-view-show buffer window t))))
 
 (defalias 'agent-chat--conversation-buffer #'agent-chat-owner)
 
@@ -2875,13 +2932,12 @@ retain their parsed markup, native code faces and measured lines."
                             (cdr agent-chat--render-block-cache)))
              (cache (make-hash-table :test #'eql))
              (entries (agent-chat--state-history agent-chat--state))
-             (index 0) (pending 0) parts)
+             (index 0) parts)
         (while entries
           (if (agent-chat--permission-entry-pending-p (car entries))
               (progn
                 (pop entries)
-                (cl-incf index)
-                (cl-incf pending))
+                (cl-incf index))
             (let* ((start index)
                    (group (agent-chat--process-entry-p (car entries)))
                    block)
@@ -2912,19 +2968,14 @@ retain their parsed markup, native code faces and measured lines."
                 (puthash start result cache)
                 (when parts (push (list "") parts))
                 (push (cdr result) parts)))))
-        (when (> pending 0)
-          (let ((lines (agent-chat--render-text-lines
-                        (agent-chat--permission-reminder pending))))
-            (when-let* ((first (seq-find (lambda (line) (> (length line) 0)) lines)))
-              (put-text-property 0 1 'agent-chat-block-start index first))
-            (when parts (push (list "") parts))
-            (push lines parts)))
         (setq agent-chat--render-block-cache (cons key cache)
               agent-chat--render-cache
-              (cons key (if parts (apply #'append (nreverse parts))
+              (cons key (cond
+                         (parts (apply #'append (nreverse parts)))
+                         ((null (agent-chat--state-history agent-chat--state))
                           (agent-chat--render-text-lines
                            (propertize "Send a prompt below to begin."
-                                       'face 'agent-chat-muted)))))))
+                                       'face 'agent-chat-muted))))))))
     (cdr agent-chat--render-cache)))
 
 
@@ -3042,7 +3093,8 @@ retain their parsed markup, native code faces and measured lines."
     (while (< pos (length text))
       (setq next (next-property-change pos text (length text)))
       (when (cl-some (lambda (property) (get-text-property pos property text))
-                    '(agent-chat-group agent-chat-entry agent-chat-link agent-chat-image))
+                    '(agent-chat-group agent-chat-entry agent-chat-link
+                      agent-chat-image agent-chat-preview-data))
         (put-text-property pos next 'keymap agent-chat--reading-control-map text))
       (when (get-text-property pos 'agent-chat-image text)
         (add-text-properties pos next
@@ -3281,7 +3333,8 @@ An active selection defers message refresh until the next ordinary command."
   (interactive "e")
   (mouse-set-point event)
   (when (cl-some (lambda (property) (get-text-property (point) property))
-                '(agent-chat-group agent-chat-entry agent-chat-link agent-chat-image))
+                '(agent-chat-group agent-chat-entry agent-chat-link
+                  agent-chat-image agent-chat-preview-data))
     (agent-chat--history-activate)))
 
 (defun agent-chat--history-activate ()
@@ -3290,7 +3343,8 @@ An active selection defers message refresh until the next ordinary command."
   (let ((group (get-text-property (point) 'agent-chat-group))
         (index (get-text-property (point) 'agent-chat-entry))
         (link (get-text-property (point) 'agent-chat-link)))
-    (cond ((get-text-property (point) 'agent-chat-image)
+    (cond ((or (get-text-property (point) 'agent-chat-image)
+               (get-text-property (point) 'agent-chat-preview-data))
            (agent-chat-preview-image))
           (link (agent-chat--open-link link))
           (t
@@ -3754,6 +3808,9 @@ Pending prompts stay queued until explicitly continued."
 
 (defun agent-chat--cleanup ()
   "Release only resources owned by this conversation buffer."
+  ;; Keep the window slots before killing strongly dedicated child buffers.
+  ;; A failed replacement must stop closing before session cleanup begins.
+  (agent-chat-view-release (current-buffer))
   (agent-chat--queue-pause "Closed")
   (setq agent-chat--queue nil)
   (when (buffer-live-p agent-chat--queue-view)
@@ -4598,7 +4655,7 @@ Shortcut keys follow option kinds; responses always carry the exact option ID."
     (lambda (_) (transient-parse-suffixes
                  'agent-chat--approval-menu
                  (plist-get (transient-scope) :respond)))]
-   ["Queue" :class transient-column :setup-children
+   ["Requests" :class transient-column :setup-children
     (lambda (_) (transient-parse-suffixes
                  'agent-chat--approval-menu
                  (plist-get (transient-scope) :queue)))]
@@ -4975,40 +5032,98 @@ Ignore a superseded selection, a closed session, or a newly started turn."
          session (if (and category (length= choices 1)) (cdar choices)
                    (cdr (assoc (completing-read "Setting: " choices nil t) choices))))))))
 
+(defun agent-chat--help-setting-available-p (&optional category)
+  "Whether this conversation can change a setting in CATEGORY."
+  (agent-chat--with-conversation
+    (let ((session agent-chat--session))
+      (and session (agent-chat--live-p session)
+           (eq (agent-chat--session-phase session) 'ready)
+           (not (agent-chat--session-busy session))
+           (seq-some #'agent-chat--option-values
+                     (agent-chat--session-options session category))))))
+
 (transient-define-prefix agent-chat-help ()
   "Conversation actions for the current standalone ACP session."
   [["Conversation"
     ("RET" "Send / queue" agent-chat-submit)
     ("C" "Interrupt" agent-chat-interrupt)
-    ("P" "Pending approvals" agent-chat-permissions)
-    ("$" "Insert skill" agent-chat-insert-skill)
-    ("i" "Paste clipboard image" agent-chat-paste-image)
-    ("@" "Insert file reference" agent-chat-insert-file)]
-   ["Queue"
-    ("Q" "View / edit / withdraw" agent-chat-queue)
-    ("R" "Resume" agent-chat-queue-resume)
-    ("X" "Clear pending" agent-chat-queue-clear)]
-   ["View"
-    ("h" "Select/copy messages" agent-chat-browse-history)
-    ("e" "Focus prompt" agent-chat-focus-prompt)
-    ("z" "Toggle process details" agent-chat-toggle-details)
-    ("u" "Account quota" agent-chat-quota-show)]
-   ["Agent"
-    ("o" "Settings" agent-chat-set-option)
-    ("p" "Permission mode" agent-chat-set-permission-mode)
-    ("!" (lambda () (agent-chat--with-conversation
-                      (if (agent-chat--permission-bypass-p agent-chat--session)
-                          "Restore permission prompts" "Bypass session permissions")))
-     agent-chat-toggle-permission-bypass)
-    ("a" "Authenticate" agent-chat-authenticate :if agent-chat--authentication-available-p)
+    ("@" "Insert file" agent-chat-insert-file)
+    ("$" "Insert skill" agent-chat-insert-skill
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (seq-some (lambda (entry) (string-prefix-p "$" (car entry)))
+                                         (agent-chat--commands)))))
+    ("i" "Paste image" agent-chat-paste-image :inapt-if-not display-graphic-p)
+    ("z" "Process details" agent-chat-toggle-details
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (and agent-chat--state
+                                    (seq-some (lambda (entry)
+                                                (memq (plist-get entry :role) '(reasoning tool)))
+                                              (agent-chat--state-history agent-chat--state))))))]
+   ["Sessions"
+    ("n" "New conversation" agent-chat-new)
+    ("f" "Fork conversation" agent-chat-fork
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (let ((session agent-chat--session))
+                                 (and session (agent-chat--live-p session)
+                                      (agent-chat--fork-supported-p session)
+                                      (if (eq (agent-chat--session-phase session) 'ready)
+                                          (agent-chat--session-id session)
+                                        (agent-chat--retry-load-startup session)))))))
+    ("l" "Open saved / ID" agent-chat-load-session)
+    ("N" "Rename session" agent-chat-rename-session)]
+   ["Input queue"
+    ("Q" (lambda () (agent-chat--with-conversation
+                      (format "Queued: %d%s" (length agent-chat--queue)
+                              (if agent-chat--queue-paused " (paused)" ""))))
+     agent-chat-queue)
+    ("R" "Resume queue" agent-chat-queue-resume
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (let ((session agent-chat--session))
+                                 (and agent-chat--queue agent-chat--queue-paused
+                                      session (agent-chat--live-p session)
+                                      (eq (agent-chat--session-phase session) 'ready)
+                                      (not (agent-chat--session-cancelling session)))))))]
+   ["Settings / connection"
+    ("m" (lambda () (agent-chat--with-conversation
+                      (truncate-string-to-width
+                       (format "Model: %s" (or (agent-chat--model-label agent-chat--session) "N/A"))
+                       28 nil nil "…")))
+     agent-chat-set-model
+     :inapt-if-not (lambda () (agent-chat--help-setting-available-p "model")))
+    ("o" "All settings" agent-chat-set-option :inapt-if-not agent-chat--help-setting-available-p)
+    ("u" "Account quota" agent-chat-quota-show
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (or agent-chat-quota--client agent-chat-quota--buckets))))
     ("r" (lambda () (agent-chat--with-conversation
                       (if (agent-chat--retry-load-startup agent-chat--session)
                           "Retry same session" "Reconnect (new session)"))) agent-chat-reconnect)
-    ("s" "Open saved session" agent-chat-open-history)
-    ("l" "Load session (select or enter ID)" agent-chat-load-session)
-    ("f" "Fork conversation" agent-chat-fork)
-    ("N" "Rename session" agent-chat-rename-session)
-    ("n" "New conversation" agent-chat-new)]]
+    ("a" "Authenticate" agent-chat-authenticate :if agent-chat--authentication-available-p)]
+   ["Permissions"
+    ("P" (lambda () (agent-chat--with-conversation
+                      (format "Pending approvals: %d"
+                              (length (and agent-chat--session
+                                           (agent-chat--session-permissions agent-chat--session))))))
+     agent-chat-permissions
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (and agent-chat--session (agent-chat--live-p agent-chat--session)
+                                    (agent-chat--session-permissions agent-chat--session)))))
+    ("p" (lambda () (agent-chat--with-conversation
+                      (truncate-string-to-width
+                       (format "Mode: %s"
+                               (or (agent-chat--permission-mode-label agent-chat--session t) "N/A"))
+                       28 nil nil "…")))
+     agent-chat-set-permission-mode
+     :inapt-if-not (lambda () (agent-chat--help-setting-available-p "mode")))
+    ("!" (lambda () (agent-chat--with-conversation
+                      (if (agent-chat--permission-bypass-p agent-chat--session)
+                          "Bypass: ON (restore prompts)" "Bypass: OFF")))
+     agent-chat-toggle-permission-bypass
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (let ((session agent-chat--session))
+                                 (and session (agent-chat--live-p session)
+                                      (or (agent-chat--permission-bypass-p session)
+                                          (and (eq (agent-chat--session-phase session) 'ready)
+                                               (not (agent-chat--session-cancelling session)))))))))]]
   (interactive)
   (let ((owner (agent-chat--require-conversation)))
     (transient-setup 'agent-chat-help nil nil

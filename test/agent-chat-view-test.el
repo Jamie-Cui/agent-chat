@@ -188,5 +188,22 @@
         (should (eq (window-buffer prompt) owner))
         (should (eq (window-buffer history) messages))))))
 
+(ert-deftest agent-chat-view-previous-buffer-is-shared-and-skips-own-panes ()
+  (agent-chat-native-with-view
+    (let ((dead (generate-new-buffer " *dead-alternate*")))
+      (kill-buffer dead)
+      (set-window-prev-buffers prompt
+                               (list (list owner 1 1) (list messages 1 1)
+                                     (list dead 1 1) (list source 1 1)))
+      (set-window-prev-buffers history (list (list owner 1 1)))
+      (let ((before (current-window-configuration))
+            (previous (copy-tree (window-prev-buffers prompt))))
+        (dolist (window (list prompt history))
+          (should (eq source (agent-chat-view-previous-buffer window))))
+        (should (equal previous (window-prev-buffers prompt)))
+        (should (compare-window-configurations before (current-window-configuration))))
+      (set-window-prev-buffers prompt (list (list owner 1 1) (list messages 1 1)))
+      (should-not (agent-chat-view-previous-buffer history)))))
+
 (provide 'agent-chat-view-test)
 ;;; agent-chat-view-test.el ends here

@@ -26,14 +26,13 @@
 ;; along with agent-chat.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
-;; Show the current perspective's Agent Chat buffers with session titles and status.
+;; Select Agent Chat buffers in the current perspective or globally, with titles and status.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'agent-chat)
 (declare-function consult--buffer-pair "consult" (buffer))
-(declare-function consult--buffer-state "consult" ())
 (declare-function consult--multi "consult" (sources &rest options))
 (declare-function persp-curr "perspective" (&optional frame))
 (declare-function persp-buffers "perspective" (perspective))
@@ -65,12 +64,50 @@ Without an active perspective, return no existing conversations."
             (with-current-buffer buffer (derived-mode-p 'agent-chat-mode))))
      (buffer-list))))
 
+(defun consult-agent-chat-buffer--state ()
+  "Preview native conversation views and restore the layout on cancellation.
+Respect `display-buffer-alist' for previews and the final selection.
+Otherwise reuse a view, or open one below the frame's main window."
+  (let ((display-action '(agent-chat-display-buffer
+                          (direction . below) (window . main)))
+        (configuration (current-window-configuration))
+        (positions (mapcar (lambda (window)
+                             (list window (window-point window) (window-start window)))
+                           (window-list nil 'no-minibuffer)))
+        preview)
+    (cl-labels
+        ((restore ()
+           (when preview
+             (set-window-configuration configuration)
+             (agent-chat-view-maintain-frame (window-configuration-frame configuration))
+             (dolist (entry positions)
+               (when (window-live-p (car entry))
+                 (set-window-point (car entry) (cadr entry))
+                 (set-window-start (car entry) (caddr entry) t)))
+             (setq preview nil))))
+      (lambda (action candidate)
+        (let ((buffer (and candidate (get-buffer candidate))))
+          (pcase action
+            ('preview
+             (if (buffer-live-p buffer)
+                 (progn
+                   (setq preview t)
+                   (display-buffer buffer display-action))
+               (restore)))
+            ('exit (restore))
+            ('return
+             (restore)
+             (when candidate
+               (unless (buffer-live-p buffer)
+                 (user-error "The selected Agent Chat buffer no longer exists"))
+               (pop-to-buffer buffer display-action)))))))))
+
 (defvar consult-agent-chat-source
   `(:name "Agent Chat"
     :category buffer
     :face consult-buffer
     :history buffer-name-history
-    :state ,#'consult--buffer-state
+    :state ,#'consult-agent-chat-buffer--state
     :items ,(lambda ()
               (mapcar #'consult--buffer-pair
                       (consult-agent-chat-buffer--buffers))))
@@ -197,6 +234,35 @@ the buffer, its background task and its membership in other perspectives."
                                 (funcall-interactively #'agent-chat nil nil 'select)))))))))
      :require-match t
      :prompt "Switch to Agent Chat: "
+     :history 'consult--buffer-history
+     :sort nil)))
+
+;;;###autoload
+(defun consult-agent-chat-buffer-all ()
+  "Switch to an Agent Chat buffer across all perspectives.
+List every live conversation in most recently used order, including those
+not associated with a perspective.  Keep the session annotations and
+preview behavior of `consult-agent-chat-buffer'.
+This command requires Consult but does not require Perspective."
+  (interactive)
+  (require 'consult)
+  (let ((buffers (cl-remove-if-not
+                  (lambda (buffer)
+                    (with-current-buffer buffer
+                      (derived-mode-p 'agent-chat-mode)))
+                  (buffer-list)))
+        (marginalia-annotators
+         (cons '(buffer builtin)
+               (and (boundp 'marginalia-annotators) marginalia-annotators))))
+    (unless buffers
+      (user-error "No Agent Chat buffers"))
+    (consult--multi
+     (list (append (list :name "All Agent Chat" :default t
+                         :annotate #'consult-agent-chat-buffer--annotate
+                         :items (mapcar #'consult--buffer-pair buffers))
+                   consult-agent-chat-source))
+     :require-match t
+     :prompt "Switch to Agent Chat (all): "
      :history 'consult--buffer-history
      :sort nil)))
 

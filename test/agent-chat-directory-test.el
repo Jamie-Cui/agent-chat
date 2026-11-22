@@ -103,9 +103,8 @@
                     (should (agent-chat--session-permissions session))
                     (should-not (codex-acp-allowed-directories client))
                     (let ((display (agent-chat--transcript agent-chat--state)))
-                      (should (string-suffix-p
-                               "Permission pending — press C-c C-p to reopen the permission menu"
-                               display))
+                      (should-not (string-match-p "Permission pending\\|permissions pending" display))
+                      (should (equal "? Approval 1" (nth 2 (agent-chat--header-line))))
                       (should-not (string-match-p "\\[Allow directory\\|\\[Reject\\|\\[Cancel" display)))
                     (should (string-match-p (regexp-quote notes)
                                             (agent-chat--transcript agent-chat--state t)))
@@ -128,8 +127,7 @@
                         (agent-chat--approval-check-window)
                         (should-not (transient-active-prefix)))
                       (switch-to-buffer owner)
-                      (should (string-match-p "Permission pending"
-                                              (agent-chat--transcript agent-chat--state)))
+                      (should (equal "? Approval 1" (nth 2 (agent-chat--header-line))))
                       (agent-chat-permissions)
                       ;; Enabling bypass also settles this already pending request.
                       (call-interactively (nth 2 (assoc "!" (plist-get (transient-scope) :respond)))))
@@ -146,8 +144,7 @@
                     (should (file-exists-p (concat notes "draft")))
                     (should (agent-chat--permission-bypass-p session))
                     (should-not (agent-chat--session-permissions session))
-                    (should-not (string-match-p "to reopen the permission menu"
-                                                (agent-chat--transcript agent-chat--state)))
+                    (should-not (string-match-p "Approval" (nth 2 (agent-chat--header-line))))
                     (when (transient-active-prefix 'agent-chat--approval-menu)
                       (transient--emergency-exit :test-next-request))
                     ;; Future directory requests also bypass in a background conversation.

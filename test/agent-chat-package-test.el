@@ -23,6 +23,7 @@
         (insert ";;; -*- lexical-binding: t; -*-\n")
         (prin1
          `(progn
+            (setq load-prefer-newer t)
             (require 'bytecomp)
             (require 'agent-chat)
             (let ((byte-compile-error-on-warn t)
@@ -30,8 +31,8 @@
                    (lambda (file)
                      (expand-file-name (concat (file-name-nondirectory file) "c")
                                        ,output))))
-              (dolist (library '("agent-chat" "agent-chat-mode-line"
-                                 "agent-chat-popwin" "agent-chat-quota"
+              (dolist (library '("agent-chat-view" "agent-chat" "agent-chat-mode-line"
+                                 "agent-chat-quota"
                                  "consult-agent-chat" "editor-context"))
                 (unless (byte-compile-file (expand-file-name (concat library ".el")
                                                              ,agent-chat-package-test--root))
