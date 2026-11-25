@@ -1605,6 +1605,23 @@ FORCE also displays a reused, previously cancelled conversation."
       (agent-chat--append agent-chat--state 'error text)
       (agent-chat--publish))))
 
+(defun agent-chat--process-diagnostic (session diagnostic)
+  "Display SESSION's unsolicited process DIAGNOSTIC without guessing severity.
+ACP wraps raw stderr in a synthetic -32603 error, even for successful logs.
+Keep that unstructured output as a notice; retain structured agent errors.
+Request failures and process exits have separate, explicit error paths."
+  (when (agent-chat--live-p session)
+    (let ((text (agent-chat--error-text diagnostic)))
+      (unless (string-blank-p text)
+        (if (and (not (stringp diagnostic))
+                 (eql (map-elt diagnostic 'code) -32603)
+                 (not (map-contains-key diagnostic 'data))
+                 (not (map-contains-key diagnostic 'type)))
+            (with-current-buffer (agent-chat--session-buffer session)
+              (agent-chat--append agent-chat--state 'notice (string-trim-right text))
+              (agent-chat--publish))
+          (agent-chat--notice session text))))))
+
 (defun agent-chat--error-text (error-data)
   "Extract a readable message from ACP ERROR-DATA."
   (if (stringp error-data) error-data
@@ -1775,53 +1792,71 @@ Callbacks from closed/replaced sessions cannot modify the current session."
                   (plist-get entry :tool-status) (map-elt tool 'status)
                   (plist-get entry :detail) (agent-chat--tool-detail tool)))))))))
 
+(defun agent-chat--restore-method (session)
+  "Return SESSION's supported restore method, preferring history loading."
+  (let ((capabilities (agent-chat--session-capabilities session)))
+    (cond
+     ((eq (map-elt capabilities 'loadSession) t) 'load)
+     ((map-contains-key (map-elt capabilities 'sessionCapabilities) 'resume)
+      'resume))))
+
 (defun agent-chat--load-session (session id &optional after-load)
-  "Load historical ACP session ID into SESSION, including replayed updates."
-  ;; Remember the choice before the request.  A rejected resume has a
-  ;; recovery target, but is not an initialized, writable session.
+  "Restore ACP session ID into SESSION, then optionally call AFTER-LOAD.
+Prefer session/load with history replay; session/resume continues without
+replaying earlier messages when loading is not advertised."
+  ;; Keep one restore intent for history, deduplication and failed retries.
   (setf (agent-chat--session-startup session)
         (plist-put (plist-put (copy-sequence (agent-chat--session-startup session))
                               :action 'load) :id id))
   (unless after-load (agent-chat--display-session session))
-  (if (not (map-elt (agent-chat--session-capabilities session) 'loadSession))
-      (agent-chat--connection-error session "Agent does not support session/load")
-    (setf (agent-chat--session-phase session) 'connecting
-          (agent-chat--session-replaying session) t)
-    (with-current-buffer (agent-chat--session-buffer session)
-      (setf (agent-chat--state-history agent-chat--state) nil
-            (agent-chat--session-tools session) nil))
-    (agent-chat--request
-     session (acp-make-session-load-request :session-id id
-                                            :cwd (agent-chat--session-cwd session)
-                                            :mcp-servers [])
-     (lambda (response)
-       (if (and (map-elt response 'sessionId)
-                (not (equal (map-elt response 'sessionId) id)))
-           (agent-chat--connection-error session "Agent loaded a different session")
-         (setf (agent-chat--session-id session) id
-               (agent-chat--session-model session) (map-elt response 'models)
-               (agent-chat--session-mode session) (map-elt response 'modes)
-               (agent-chat--session-config-options session) (map-elt response 'configOptions))
-         (let ((pending (agent-chat--session-pending-updates session)))
-           (setf (agent-chat--session-pending-updates session) nil)
-           (dolist (notification (nreverse pending))
-             (agent-chat--notification session notification)))
-         (setf (agent-chat--session-replaying session) nil)
-         (if after-load (funcall after-load)
-           (setf (agent-chat--session-phase session) 'ready)
-           (agent-chat--refresh-session session))))
-     (lambda (err)
-       (if (and (not after-load) (eq (agent-chat--session-agent session) 'codex)
-                (map-elt (agent-chat--session-client session) :codex-acp-state)
-                (listp err) (equal (map-nested-elt err '(_meta codex-acp-backend)) "external"))
-           (agent-chat--load-native-codex-session session id)
-         (agent-chat--connection-error session err)))
-     agent-chat-connect-timeout)))
+  (let ((method (agent-chat--restore-method session)))
+    (if (not method)
+        (agent-chat--connection-error session "Agent does not support session/load or session/resume")
+      (setf (agent-chat--session-phase session) 'connecting
+            (agent-chat--session-replaying session) (eq method 'load))
+      (with-current-buffer (agent-chat--session-buffer session)
+        (setf (agent-chat--state-history agent-chat--state) nil
+              (agent-chat--session-tools session) nil))
+      (agent-chat--request
+       session (funcall (if (eq method 'load)
+                            #'acp-make-session-load-request
+                          #'acp-make-session-resume-request)
+                        :session-id id :cwd (agent-chat--session-cwd session)
+                        :mcp-servers [])
+       (lambda (response)
+         (if (and (map-elt response 'sessionId)
+                  (not (equal (map-elt response 'sessionId) id)))
+             (agent-chat--connection-error session "Agent restored a different session")
+           (setf (agent-chat--session-id session) id
+                 (agent-chat--session-model session) (map-elt response 'models)
+                 (agent-chat--session-mode session) (map-elt response 'modes)
+                 (agent-chat--session-config-options session) (map-elt response 'configOptions))
+           (let ((pending (agent-chat--session-pending-updates session)))
+             (setf (agent-chat--session-pending-updates session) nil)
+             (dolist (notification (nreverse pending))
+               (agent-chat--notification session notification)))
+           (setf (agent-chat--session-replaying session) nil)
+           (when (eq method 'resume)
+             (with-current-buffer (agent-chat--session-buffer session)
+               (agent-chat--append
+                agent-chat--state 'notice
+                "Session resumed · Earlier messages remain in the agent's context but are not replayed here")))
+           (if after-load (funcall after-load)
+             (setf (agent-chat--session-phase session) 'ready)
+             (agent-chat--refresh-session session))))
+       (lambda (err)
+         (if (and (eq method 'load) (not after-load)
+                  (eq (agent-chat--session-agent session) 'codex)
+                  (map-elt (agent-chat--session-client session) :codex-acp-state)
+                  (listp err) (equal (map-nested-elt err '(_meta codex-acp-backend)) "external"))
+             (agent-chat--load-native-codex-session session id)
+           (agent-chat--connection-error session err)))
+       agent-chat-connect-timeout))))
 
 (defun agent-chat--fork-supported-p (session)
   "Whether SESSION advertises forking and history loading."
   (and session
-       (map-elt (agent-chat--session-capabilities session) 'loadSession)
+       (eq (map-elt (agent-chat--session-capabilities session) 'loadSession) t)
        (map-contains-key (map-elt (agent-chat--session-capabilities session)
                                  'sessionCapabilities) 'fork)))
 
@@ -1940,7 +1975,7 @@ Otherwise accept a selection or a literal session ID."
                                             (cycle-sort-function . identity))
                                (complete-with-action action choices input predicate))))
                     (choice (completing-read
-                             (if include-new "Codex session: " "Select session or enter ID: ")
+                             (if include-new "Session: " "Select session or enter ID: ")
                              table nil include-new nil nil (when include-new "New session")))
                     (item (cdr (assoc choice choices))))
                (when (agent-chat--live-p session)
@@ -1965,7 +2000,7 @@ adds New session and falls back to it if session/list is unsupported."
                                     'sessionCapabilities)
                             'list))
       (cond (include-new (agent-chat--new-session session))
-            ((map-elt (agent-chat--session-capabilities session) 'loadSession)
+            ((agent-chat--restore-method session)
              (agent-chat--select-session session nil))
             (t (agent-chat--connection-error session "Agent does not support session/list")))
     (agent-chat--request
@@ -1977,7 +2012,7 @@ adds New session and falls back to it if session/list is unsupported."
          (if next
              (agent-chat--list-history session next include-new sessions)
            (agent-chat--select-session session sessions include-new))))
-     (when (or include-new (map-elt (agent-chat--session-capabilities session) 'loadSession))
+     (when (or include-new (agent-chat--restore-method session))
        (lambda (error-data)
          (agent-chat--notice session (format "Could not list saved sessions: %s"
                                             (agent-chat--error-text error-data)))
@@ -2001,7 +2036,7 @@ adds New session and falls back to it if session/list is unsupported."
     (acp-subscribe-to-errors
      :client client :buffer buffer
      :on-error (lambda (err)
-                 (agent-chat--notice session (agent-chat--error-text err)))))
+                 (agent-chat--process-diagnostic session err))))
   (agent-chat--request
    session (acp-make-initialize-request
             :protocol-version 1
@@ -2017,7 +2052,7 @@ adds New session and falls back to it if session/list is unsupported."
        (let ((startup (agent-chat--session-startup session)))
          (pcase (plist-get startup :action)
            ('select
-            (if (eq (map-elt (agent-chat--session-capabilities session) 'loadSession) t)
+            (if (agent-chat--restore-method session)
                 (agent-chat--list-history session nil t)
               (agent-chat--new-session session)))
            ('browse (agent-chat--list-history session))
@@ -4064,7 +4099,7 @@ Display with `pop-to-buffer', respecting `display-buffer-alist'."
                         (agent-chat--list-history session nil (eq action 'select)))
                        ((and (eq action 'load)
                              (eq agent-chat--client-maker-override :external))
-                        (agent-chat--load-native-codex-session session (plist-get startup :id)))))))
+                        (agent-chat--restart-connection startup))))))
                 (agent-chat--redraw))
               existing)
           (let* ((agent (or agent (if (called-interactively-p 'interactive)

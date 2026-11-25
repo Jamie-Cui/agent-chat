@@ -5,7 +5,6 @@
 
 (require 'ert)
 (require 'agent-chat-mode-line)
-(require 'consult-agent-chat)
 (require 'perspective)
 (defvar persp-mode)
 
@@ -224,11 +223,6 @@
                  (with-current-buffer (window-buffer (selected-window))
                    (let ((value (agent-chat-mode-line--render)))
                      (should (equal value (concat " (" expected ") ")))
-                     (let ((entries (consult-agent-chat-buffer--buffers))
-                           (cached (gethash (persp-curr) agent-chat-mode-line--perspectives)))
-                       (should (= (length entries) (aref cached 0)))
-                       (should (cl-every (lambda (buffer) (memq buffer (persp-buffers (persp-curr))))
-                                         entries)))
                      (should (equal (format-mode-line
                                      agent-chat-mode-line--mode-line nil
                                      (selected-window) (current-buffer)) value))

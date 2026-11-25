@@ -32,6 +32,34 @@ Magent support is optional and requires its separate package. Its in-process
 client keeps Agent Chat's control plane local, so Magent conversations also work
 in TRAMP projects.
 
+*** DSH backend
+
+DSH can run as a local external ACP agent. Initialize its dedicated profile
+once with ~dsh --profile acp --help~, then configure that profile's provider,
+model and credential reference. Its settings are independent of the Web profile;
+credentials saved in the shared DSH store do not need to be copied into Emacs.
+With DSH and Node available on Emacs's process search path, add:
+
+#+begin_src emacs-lisp
+(with-eval-after-load 'agent-chat
+  (setf (alist-get 'dsh agent-chat-agents)
+        '(:name "DSH" :command ("dsh" "--profile" "acp"))))
+#+end_src
+
+Choose DSH when creating a conversation. This starts a separate ACP process,
+not a connection to an existing Web conversation. Local workspaces, ordinary
+messages, tool updates, permission requests and advertised model settings use
+the existing frontend. TRAMP is not supported by this external configuration.
+DSH's ACP interface publishes committed message updates rather than raw token
+deltas and does not expose its Web-only presentation cards or commands.
+
+Use ~? l~ or ~/load SESSION-ID~ to continue a saved DSH session after its
+previous client releases it. DSH advertises ~session/resume~, not
+~session/load~: the model retains context, but earlier messages are not
+replayed into the new view. Fork and other unadvertised operations remain
+unavailable. A normal reconnect still starts a new session; use the history
+picker to continue a saved one.
+
 *** Source-only dependencies
 
 Package dependency headers contain names and minimum versions, not Git URLs.
@@ -50,8 +78,8 @@ Agent Chat. These are setup commands; keep them out of the normal init file.
 
 ** Optional integrations
 
-- ~consult-agent-chat~ requires Consult. The current-perspective picker also
-  requires Perspective; the global picker works without it.
+- ~consult-agent-chat~ requires Consult and shares Emacs's built-in project
+  discovery with ~agent-chat~.
 - ~agent-chat-mode-line~ requires Perspective; enable
   ~agent-chat-mode-line-mode~ explicitly.
 - Evil, Embark, Org asynchronous formula preview and Mermaid rendering are
@@ -102,10 +130,13 @@ The package does not install this rule. Placement options apply when creating
 a view; reusing one preserves its position and size. ~display-buffer~ keeps
 focus unchanged, while ~pop-to-buffer~ selects the conversation's draft window.
 
-Consult (~M-x consult-agent-chat-buffer~) lists conversations in the current
-perspective and previews both panes. ~M-x consult-agent-chat-buffer-all~ lists
-all live conversations, including those outside any perspective, in most
-recently used order. Both commands show one entry per conversation.
+Consult (~M-x consult-agent-chat-buffer~) lists all live conversations. It
+shows the current project's sessions first. Outside a project, it shows general
+sessions on the current host first. Actions comes next, followed by other
+projects and the remaining conversations with no project. Each group lists
+sessions in most recently used order. ~M-x consult-agent-chat-buffer-all~ lists the same live
+conversations in a single group. Both commands show one entry per conversation
+and preview both panes.
 Both pickers reuse a native conversation view even without a display rule;
 when no view exists, they open one below the frame's main window. Your
 ~display-buffer-alist~ rules take precedence for previews and final selection.
@@ -180,6 +211,8 @@ Use ~M-x agent-chat-load-session~, ~? l~ or ~/load~ to select a saved
 session by title or paste its ID in the same prompt.  The picker lists
 sessions for the current workspace.  Use ~/load SESSION-ID~ to skip the
 picker.  An open session reuses its buffer, including while it is running.
+Backends that advertise only ~session/resume~ continue the saved context without
+replaying earlier messages; the new view explicitly notes this limitation.
 
 ~C-c C-f~, ~? f~, ~/fork~ or ~M-x agent-chat-fork~ branches a conversation into a
 new persistent session with the same backend, workspace, scope, model and effort.
@@ -218,7 +251,9 @@ restore them.
 
 Tests and profiling tools live in ~test/~ and ~tools/~. They do not read
 dotfiles or require a personal init file. Install runtime dependencies first;
-the full suite also uses Evil, Consult, Perspective, Marginalia and Corfu.
+the full suite also uses Evil, Consult, Vertico, Perspective, Marginalia and Corfu.
+Picker regressions exercise a real minibuffer with simulated candidate navigation,
+cancellation and confirmation, including transitions between Sessions and Actions.
 Formula adapter tests mock Org's optional preview interface. Real formula
 rendering and GUI tests skip when their runtime support is unavailable.
 A separate subprocess checks loading and byte compilation with only the runtime

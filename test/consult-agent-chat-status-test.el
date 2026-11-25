@@ -1,7 +1,6 @@
 ;;; consult-agent-chat-status-test.el --- Agent Chat picker status tests -*- lexical-binding: t; no-byte-compile: t; -*-
 
 (require 'consult)
-(require 'perspective)
 
 (require 'ert)
 (require 'consult)
@@ -79,7 +78,9 @@
     (let ((buffer (current-buffer)) (saved marginalia-annotators)
           (original-state (plist-get consult-agent-chat-source :state)))
       (setq agent-chat--state (agent-chat--state-create :status 'running))
-      (cl-letf (((symbol-function 'consult-agent-chat-buffer--buffers) (lambda () (list buffer)))
+      (cl-letf (((symbol-function 'consult-agent-chat-buffer--live-buffers) (lambda () (list buffer)))
+                ((symbol-function 'consult-agent-chat-buffer--project-root)
+                 (lambda (&rest _) "/tmp/"))
                 ((symbol-function 'consult--multi)
                  (lambda (sources &rest _options)
                    (let* ((source (car sources))

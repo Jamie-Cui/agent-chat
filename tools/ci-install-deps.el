@@ -50,7 +50,7 @@
       (package-vc-install source)))
 
   ;; Optional integrations exercised by the full ERT suite.
-  (dolist (name '(package-lint evil consult perspective marginalia corfu embark))
+  (dolist (name '(package-lint evil consult vertico perspective marginalia corfu embark))
     (unless (package-installed-p name)
       (package-install name)))
 

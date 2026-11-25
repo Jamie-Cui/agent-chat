@@ -1,7 +1,6 @@
 ;;; agent-chat-native-window-test.el --- Native Agent Chat view contracts -*- lexical-binding: t; no-byte-compile: t; -*-
 
 (require 'consult)
-(require 'perspective)
 
 (require 'ert)
 (require 'evil)
@@ -275,11 +274,8 @@
 
 (ert-deftest agent-chat-native-one-consult-entry-and-owned-lifetime ()
   (agent-chat-native-with-view
-    (let ((persp-mode t)
-          (perspective (make-persp-internal :buffers (list owner messages))))
-      (cl-letf (((symbol-function 'persp-curr) (lambda (&optional _) perspective)))
-        (let ((entries (consult-agent-chat-buffer--buffers)))
-          (should (equal entries (list owner))))))
+    (cl-letf (((symbol-function 'buffer-list) (lambda (&optional _) (list owner messages))))
+      (should (equal (consult-agent-chat-buffer--live-buffers) (list owner))))
     (kill-buffer owner)
     (should-not (buffer-live-p messages))))
 

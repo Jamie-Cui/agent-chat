@@ -1,7 +1,6 @@
 ;;; consult-agent-chat-new-test.el --- Agent Chat picker creation tests -*- lexical-binding: t; no-byte-compile: t; -*-
 
 (require 'consult)
-(require 'perspective)
 
 (require 'ert)
 (require 'consult-agent-chat)
@@ -23,9 +22,10 @@
      (with-temp-buffer
        (setq default-directory directory)
        (let ((origin (current-buffer)))
-         (cl-letf (((symbol-function 'project-current)
-                    (lambda (&rest _) (ert-fail "The picker must not discover projects")))
-                   ((symbol-function 'consult-agent-chat-buffer--buffers)
+         (cl-letf (((symbol-function 'consult-agent-chat-buffer--project-root)
+                    (lambda (path _cache)
+                      (when (string-prefix-p directory path) directory)))
+                   ((symbol-function 'consult-agent-chat-buffer--live-buffers)
                     (lambda () buffers))
                    ((symbol-function 'agent-chat)
                     (lambda (&optional _agent _directory new)
@@ -61,7 +61,7 @@
                (lambda (collection &rest options)
                  (let* ((candidates (funcall collection nil))
                         (candidate (car candidates)))
-                   (should (= 3 (length candidates)))
+                   (should (= 2 (length candidates)))
                    (should (eq 'buffer (car (get-text-property 0 'multi-category candidate))))
                    (should (equal "Sessions" (funcall (plist-get options :group) candidate nil)))
                    (should (equal "Actions" (funcall (plist-get options :group) (cadr candidates) nil)))
@@ -72,7 +72,7 @@
       (consult-agent-chat-buffer))
     (should-not created)))
 
-(ert-deftest consult-agent-chat-new-projects-share-one-session-group ()
+(ert-deftest consult-agent-chat-new-project-subdirectories-share-one-session-group ()
   (consult-agent-chat-new-test--workspace
     (setq buffers (list (consult-agent-chat-new-test--buffer directory)
                        (consult-agent-chat-new-test--buffer
@@ -81,9 +81,9 @@
                (lambda (collection &rest options)
                  (let* ((candidates (funcall collection nil))
                         (group (plist-get options :group)))
-                   (should (= 4 (length candidates)))
+                   (should (= 3 (length candidates)))
                    (should (equal (mapcar (lambda (candidate) (funcall group candidate nil)) candidates)
-                                  '("Sessions" "Sessions" "Actions" "Actions")))
+                                  '("Sessions" "Sessions" "Actions")))
                    (should (string-prefix-p "New agent-chat buffer" (cl-find-if (lambda (candidate) (string-prefix-p "New agent-chat buffer" candidate)) candidates)))
                    (funcall (plist-get options :lookup) (cadr candidates) candidates)))))
       (consult-agent-chat-buffer))
@@ -142,7 +142,7 @@
     (cl-letf (((symbol-function 'consult--read)
                (lambda (collection &rest options)
                  (let ((candidates (funcall collection nil)))
-                   (should (= 3 (length candidates)))
+                   (should (= 2 (length candidates)))
                    (should (eq 'buffer (car (get-text-property 0 'multi-category (car candidates)))))
                    (should (equal "Actions" (funcall (plist-get options :group) (cadr candidates) nil)))
                    (funcall (plist-get options :lookup) "" candidates)))))
@@ -156,7 +156,7 @@
                (lambda (collection &rest options)
                  (let* ((candidates (funcall collection nil))
                         (new (cl-find-if (lambda (candidate) (string-prefix-p "New agent-chat buffer" candidate)) candidates)))
-                   (should (= 3 (length candidates)))
+                   (should (= 2 (length candidates)))
                    (should (equal "Actions" (funcall (plist-get options :group) new nil)))
                    (funcall (plist-get options :lookup) new candidates)))))
       (consult-agent-chat-buffer))
@@ -183,7 +183,7 @@
             prompts started)
         (cl-letf (((symbol-function 'project-current)
                    (lambda (&rest _) (cons 'transient temporary-file-directory)))
-                  ((symbol-function 'consult-agent-chat-buffer--buffers) #'ignore)
+                  ((symbol-function 'consult-agent-chat-buffer--live-buffers) #'ignore)
                   ((symbol-function 'agent-chat--workspace-buffer) #'ignore)
                   ((symbol-function 'agent-chat--source-context) #'ignore)
                   ((symbol-function 'agent-chat--redraw) #'ignore)
@@ -208,14 +208,12 @@
           (should (equal prompts '("Agent: ")))
           (should (equal started case)))))))
 
-(ert-deftest consult-agent-chat-new-never-reuses-another-perspective ()
+(ert-deftest consult-agent-chat-new-never-reuses-an-existing-session ()
   (dolist (scope '(directory host))
     (save-window-excursion
       (with-temp-buffer
         (let* ((noninteractive nil)
                (default-directory temporary-file-directory)
-               (persp-mode t)
-               (perspective (make-persp-internal :name "empty"))
                (foreign (consult-agent-chat-new-test--buffer default-directory scope))
                (foreign-session (agent-chat--session-create
                                  :buffer foreign :agent 'codex :cwd default-directory
@@ -225,8 +223,10 @@
               (progn
                 (with-current-buffer foreign
                   (setq agent-chat--session foreign-session)
-                  (insert "Keep the other perspective's draft"))
-                (cl-letf (((symbol-function 'persp-curr) (lambda (&optional _) perspective))
+                  (insert "Keep the existing session's draft"))
+                (cl-letf (((symbol-function 'consult-agent-chat-buffer--project-root) #'ignore)
+                          ((symbol-function 'consult-agent-chat-buffer--live-buffers)
+                           (lambda () (list foreign)))
                           ((symbol-function 'project-current)
                            (lambda (&rest _)
                              (and (eq scope 'directory) (cons 'transient default-directory))))
@@ -235,11 +235,14 @@
                           ((symbol-function 'agent-chat--redraw) #'ignore)
                           ((symbol-function 'consult--read)
                            (lambda (collection &rest options)
-                             (let ((candidates (funcall collection nil)))
+                             (let* ((candidates (funcall collection nil))
+                                    (new (cl-find-if
+                                          (lambda (candidate)
+                                            (string-prefix-p "New agent-chat buffer" candidate))
+                                          candidates)))
                                (should (= 2 (length candidates)))
-                               (should (string-prefix-p "New agent-chat buffer" (car candidates)))
-                               (should (string-prefix-p "Include agent-chat buffer" (cadr candidates)))
-                               (funcall (plist-get options :lookup) "" candidates))))
+                               (should new)
+                               (funcall (plist-get options :lookup) new candidates))))
                           ((symbol-function 'completing-read)
                            (lambda (prompt &rest _)
                              (should (equal prompt "Agent: ")) "codex"))
@@ -247,7 +250,7 @@
                            (lambda (agent &optional startup)
                              (setq created (current-buffer) started startup)
                              (should (eq agent 'codex)))))
-                  ;; Prove the hidden session would otherwise be reusable.
+                  ;; Prove the existing session would otherwise be reusable.
                   (should (eq (agent-chat--workspace-buffer default-directory 'codex scope) foreign))
                   (consult-agent-chat-buffer)
                   (should (buffer-live-p created))
@@ -256,7 +259,7 @@
                   (should (eq (buffer-local-value 'agent-chat--scope created) scope))
                   (should (string-match-p "New source context" (with-current-buffer created (buffer-string))))
                   (should (equal (with-current-buffer foreign (buffer-string))
-                                 "Keep the other perspective's draft"))
+                                 "Keep the existing session's draft"))
                   (should (eq foreign-session (buffer-local-value 'agent-chat--session foreign)))
                   (should (agent-chat--session-busy foreign-session))
                   (should-not (agent-chat--session-stopped foreign-session))))

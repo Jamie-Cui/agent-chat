@@ -26,19 +26,16 @@
 ;; along with agent-chat.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
-;; Select Agent Chat buffers in the current perspective or globally, with titles and status.
+;; Select live Agent Chat buffers with project groups, titles and status.
 
 ;;; Code:
 
 (require 'cl-lib)
+(require 'project)
+(require 'seq)
 (require 'agent-chat)
 (declare-function consult--buffer-pair "consult" (buffer))
 (declare-function consult--multi "consult" (sources &rest options))
-(declare-function persp-curr "perspective" (&optional frame))
-(declare-function persp-buffers "perspective" (perspective))
-(declare-function persp-add-buffer "perspective" (buffer-or-name))
-(declare-function persp-forget-buffer "perspective" (buffer))
-(defvar persp-mode)
 (defvar consult--buffer-history)
 
 (defvar marginalia-annotators)
@@ -54,31 +51,27 @@
                             'face 'font-lock-doc-face 'help-echo title)
                 "  " (agent-chat--conversation-status t))))))
 
-(defun consult-agent-chat-buffer--buffers ()
-  "Return the current perspective's Agent Chat composers in MRU order.
-Without an active perspective, return no existing conversations."
-  (let ((members (and persp-mode (persp-buffers (persp-curr)))))
-    (cl-remove-if-not
-     (lambda (buffer)
-       (and (memq buffer members)
-            (with-current-buffer buffer (derived-mode-p 'agent-chat-mode))))
-     (buffer-list))))
+(defun consult-agent-chat-buffer--live-buffers ()
+  "Return all live Agent Chat composers in MRU order."
+  (cl-remove-if-not
+   (lambda (buffer)
+     (with-current-buffer buffer (derived-mode-p 'agent-chat-mode)))
+   (buffer-list)))
 
 (defun consult-agent-chat-buffer--state ()
   "Preview native conversation views and restore the layout on cancellation.
 Respect `display-buffer-alist' for previews and the final selection.
-Otherwise reuse a view, or open one below the frame's main window."
+Otherwise reuse a view, or open one below the frame's main window.
+Capture the layout at Consult's `setup', after the minibuffer is active;
+restore views during `preview' or `exit', preserving the live input."
   (let ((display-action '(agent-chat-display-buffer
                           (direction . below) (window . main)))
-        (configuration (current-window-configuration))
-        (positions (mapcar (lambda (window)
-                             (list window (window-point window) (window-start window)))
-                           (window-list nil 'no-minibuffer)))
-        preview)
+        configuration positions preview)
     (cl-labels
         ((restore ()
            (when preview
-             (set-window-configuration configuration)
+             ;; Keep input and point while restoring this minibuffer's origin.
+             (set-window-configuration configuration nil t)
              (agent-chat-view-maintain-frame (window-configuration-frame configuration))
              (dolist (entry positions)
                (when (window-live-p (car entry))
@@ -88,6 +81,12 @@ Otherwise reuse a view, or open one below the frame's main window."
       (lambda (action candidate)
         (let ((buffer (and candidate (get-buffer candidate))))
           (pcase action
+            ('setup
+             (setq configuration (current-window-configuration)
+                   positions
+                   (mapcar (lambda (window)
+                             (list window (window-point window) (window-start window)))
+                           (window-list nil 'no-minibuffer))))
             ('preview
              (if (buffer-live-p buffer)
                  (progn
@@ -96,7 +95,6 @@ Otherwise reuse a view, or open one below the frame's main window."
                (restore)))
             ('exit (restore))
             ('return
-             (restore)
              (when candidate
                (unless (buffer-live-p buffer)
                  (user-error "The selected Agent Chat buffer no longer exists"))
@@ -110,128 +108,111 @@ Otherwise reuse a view, or open one below the frame's main window."
     :state ,#'consult-agent-chat-buffer--state
     :items ,(lambda ()
               (mapcar #'consult--buffer-pair
-                      (consult-agent-chat-buffer--buffers))))
+                      (consult-agent-chat-buffer--live-buffers))))
   "Agent Chat buffer source for `consult-agent-chat-buffer'.")
 
-(defun consult-agent-chat-buffer--include (perspective)
-  "Select an existing conversation to include in PERSPECTIVE.
-Preserve its session and membership elsewhere.  Do not preview candidates."
-  (unless (and persp-mode (eq perspective (persp-curr)))
-    (user-error "The current perspective has changed"))
-  (let* ((members (persp-buffers perspective))
-         (buffers
-          (cl-remove-if-not
-           (lambda (buffer)
-             (and (not (memq buffer members))
-                  (with-current-buffer buffer (derived-mode-p 'agent-chat-mode))))
-           (buffer-list))))
-    (unless buffers
-      (user-error "No Agent Chat buffers outside the current perspective"))
-    (when-let* ((selection
-                (consult--multi
-                 (list (list :name "Sessions" :category 'buffer
-                             :face 'consult-buffer :default t
-                             :items (mapcar #'consult--buffer-pair buffers)
-                             :annotate #'consult-agent-chat-buffer--annotate))
-                 :prompt "Include Agent Chat buffer: " :require-match t :sort nil))
-               (buffer (car selection)))
-      (unless (and persp-mode (eq perspective (persp-curr)))
-        (user-error "The current perspective has changed"))
-      (unless (and (buffer-live-p buffer) (memq buffer buffers)
-                   (eq buffer (agent-chat-owner buffer)))
-        (user-error "The selected conversation is no longer available"))
-      ;; Include the composer and its existing messages/queue views together.
-      ;; Adding membership does not move, display or restart the conversation.
-      (dolist (view (buffer-list))
-        (when (eq buffer (agent-chat-owner view))
-          (persp-add-buffer view))))))
+(defun consult-agent-chat-buffer--session-source (name buffers &optional default)
+  "Make a Consult source named NAME for BUFFERS, with DEFAULT priority."
+  (append (list :name name :default default
+                :annotate #'consult-agent-chat-buffer--annotate
+                :items (mapcar #'consult--buffer-pair buffers))
+          consult-agent-chat-source))
 
-(defun consult-agent-chat-buffer--ignore (perspective)
-  "Select a conversation to disassociate from PERSPECTIVE without killing it.
-Do not preview candidates: choosing an action must not display another session."
-  (unless (and persp-mode (eq perspective (persp-curr)))
-    (user-error "The current perspective has changed"))
-  (let ((buffers (consult-agent-chat-buffer--buffers)))
-    (unless buffers
-      (user-error "No Agent Chat buffers in the current perspective"))
-    (when-let* ((selection
-                (consult--multi
-                 (list (list :name "Sessions" :category 'buffer
-                             :face 'consult-buffer :default t
-                             :items (mapcar #'consult--buffer-pair buffers)
-                             :annotate #'consult-agent-chat-buffer--annotate))
-                 :prompt "Ignore Agent Chat buffer: " :require-match t :sort nil))
-               (buffer (car selection)))
-      (unless (and persp-mode (eq perspective (persp-curr)))
-        (user-error "The current perspective has changed"))
-      (unless (and (buffer-live-p buffer) (memq buffer buffers)
-                   (memq buffer (persp-buffers perspective)))
-        (user-error "The selected conversation is no longer in this perspective"))
-      ;; Forget owned views as well, so restoring the perspective cannot show
-      ;; the ignored conversation through an orphaned messages/queue window.
-      ;; Perspective normally protects its last buffer; disassociation is safe
-      ;; here even when this conversation is the perspective's only member.
-      (dolist (view (append (remq buffer (copy-sequence (persp-buffers perspective)))
-                           (list buffer)))
-        (when (and (buffer-live-p view)
-                   (eq buffer (agent-chat-owner view)))
-          (let ((kill-buffer-query-functions
-                 (remq 'persp-maybe-kill-buffer kill-buffer-query-functions)))
-            (persp-forget-buffer view)))))))
+(defun consult-agent-chat-buffer--directory (buffer)
+  "Return BUFFER's working directory or the directory of its chat session."
+  (with-current-buffer (or (agent-chat-owner buffer) buffer)
+    (or (and agent-chat--session (agent-chat--session-cwd agent-chat--session))
+        default-directory)))
+
+(defun consult-agent-chat-buffer--project-root (directory cache)
+  "Return the project root for DIRECTORY, memoized in CACHE.
+Only look up a remote project through an existing connection."
+  (let* ((directory (file-name-as-directory directory))
+         (cached (gethash directory cache 'unknown)))
+    (if (eq cached 'unknown)
+        (puthash
+         directory
+         (when (or (not (file-remote-p directory)) (file-remote-p directory nil t))
+           (let ((default-directory directory))
+             (when-let* ((project (project-current nil directory)))
+               (file-name-as-directory
+                (expand-file-name (project-root project) directory)))))
+         cache)
+      cached)))
+
+(defun consult-agent-chat-buffer--on-host-p (buffer host)
+  "Return non-nil if BUFFER holds a general session on HOST."
+  (with-current-buffer buffer
+    (and (eq agent-chat--scope 'host)
+         agent-chat--session
+         (when-let* ((cwd (agent-chat--session-cwd agent-chat--session)))
+           (equal host (agent-chat--workspace-key cwd 'host))))))
+
+(defun consult-agent-chat-buffer--project-sources (groups)
+  "Build Consult sources for the remaining project GROUPS."
+  (let ((projects (sort (delq nil (mapcar #'car groups)) #'string-lessp))
+        (unassigned (alist-get nil groups)))
+    (append
+     (mapcar (lambda (project)
+               (consult-agent-chat-buffer--session-source
+                (format "Project: %s" (abbreviate-file-name (directory-file-name project)))
+                (alist-get project groups nil nil #'equal)))
+             projects)
+     (when unassigned
+       (list (consult-agent-chat-buffer--session-source "No Project" unassigned))))))
 
 ;;;###autoload
 (defun consult-agent-chat-buffer ()
-  "Switch to an Agent Chat buffer in the current perspective.
-Show its session title and status, using the same membership as the mode line.
-Group existing conversations under Sessions in most recently used order.
-Actions always offers New agent-chat buffer, which is the default when
-there are no sessions.  Otherwise default to the most recent session.
-New creates a separate buffer, never reusing an existing conversation.
-Codex then offers a new session or a saved session to load.
-Include adds an existing conversation to this perspective without removing
-it from others, changing its working directory or restarting its session.
-Ignore asks which conversation to remove from this perspective, keeping
-the buffer, its background task and its membership in other perspectives."
+  "Switch to any live Agent Chat buffer, grouped by project.
+Use Emacs project discovery, as in `agent-chat'.
+List sessions in the current project first, or general sessions on the
+current host when outside a project.  Then list Actions, other projects,
+and remaining sessions without a project.  Order sessions within each
+group by recency.  Default to the most recent session in the first group,
+or New agent-chat buffer when there are no matching sessions.  New opens
+a separate conversation and offers Codex users a choice between starting
+a new session and loading a saved one."
   (interactive)
   (require 'consult)
-  (require 'perspective)
-  ;; Use Consult's aligned title/status fields instead of Marginalia's generic
-  ;; buffer columns, only for this picker.  Keep the category for buffer actions.
+  ;; Use the session annotation while retaining Consult's buffer category.
   (let* ((origin (current-buffer))
          (directory default-directory)
-         (perspective (and persp-mode (persp-curr)))
-         (buffers (consult-agent-chat-buffer--buffers))
+         (cache (make-hash-table :test #'equal))
+         (origin-directory (consult-agent-chat-buffer--directory origin))
+         (current (consult-agent-chat-buffer--project-root origin-directory cache))
+         (host (unless current (agent-chat--workspace-key origin-directory 'host)))
+         (current-key (or current 'current-host))
+         (groups (seq-group-by
+                  (lambda (buffer)
+                    (if (and host (consult-agent-chat-buffer--on-host-p buffer host))
+                        'current-host
+                      (consult-agent-chat-buffer--project-root
+                       (consult-agent-chat-buffer--directory buffer) cache)))
+                  (consult-agent-chat-buffer--live-buffers)))
+         (local (alist-get current-key groups nil nil #'equal))
          (marginalia-annotators
           (cons '(buffer builtin)
                 (and (boundp 'marginalia-annotators) marginalia-annotators))))
     (consult--multi
-     (delq nil
-           (list (when buffers
-                   (append (list :name "Sessions" :default t
-                                 :annotate #'consult-agent-chat-buffer--annotate
-                                 :items (mapcar #'consult--buffer-pair buffers))
-                           consult-agent-chat-source))
-                 ;; An action has no preview state and only runs on selection.
-                 (list :name "Actions" :category 'agent-chat-action
-                       :default (not buffers)
-                       :items (append '("New agent-chat buffer")
-                                      (and perspective '("Include agent-chat buffer"))
-                                      (and buffers '("Ignore agent-chat buffer")))
-                       :annotate #'ignore
-                       :action
-                       (lambda (action)
-                         (pcase action
-                           ("Include agent-chat buffer"
-                            (consult-agent-chat-buffer--include perspective))
-                           ("Ignore agent-chat buffer"
-                            (consult-agent-chat-buffer--ignore perspective))
-                           ("New agent-chat buffer"
-                            (unless (buffer-live-p origin)
-                              (user-error "The originating buffer no longer exists"))
-                            (agent-chat--with-command-buffer origin
-                              (let ((default-directory directory)
-                                    (current-prefix-arg nil))
-                                (funcall-interactively #'agent-chat nil nil 'select)))))))))
+     (append
+      (when local
+        (list (consult-agent-chat-buffer--session-source
+               (if current "Sessions" "Current Host") local t)))
+      (list
+       (list :name "Actions" :category 'agent-chat-action
+             :default (not local)
+             :items '("New agent-chat buffer")
+             :annotate #'ignore
+             :action
+             (lambda (_action)
+               (unless (buffer-live-p origin)
+                 (user-error "The originating buffer no longer exists"))
+               (agent-chat--with-command-buffer origin
+                 (let ((default-directory directory)
+                       (current-prefix-arg nil))
+                   (funcall-interactively #'agent-chat nil nil 'select))))))
+      (consult-agent-chat-buffer--project-sources
+       (assoc-delete-all current-key groups)))
      :require-match t
      :prompt "Switch to Agent Chat: "
      :history 'consult--buffer-history
@@ -239,28 +220,19 @@ the buffer, its background task and its membership in other perspectives."
 
 ;;;###autoload
 (defun consult-agent-chat-buffer-all ()
-  "Switch to an Agent Chat buffer across all perspectives.
-List every live conversation in most recently used order, including those
-not associated with a perspective.  Keep the session annotations and
-preview behavior of `consult-agent-chat-buffer'.
-This command requires Consult but does not require Perspective."
+  "Switch to an Agent Chat buffer from a single list of live conversations.
+List conversations in most recently used order, with the annotations and
+preview behavior of `consult-agent-chat-buffer'."
   (interactive)
   (require 'consult)
-  (let ((buffers (cl-remove-if-not
-                  (lambda (buffer)
-                    (with-current-buffer buffer
-                      (derived-mode-p 'agent-chat-mode)))
-                  (buffer-list)))
+  (let ((buffers (consult-agent-chat-buffer--live-buffers))
         (marginalia-annotators
          (cons '(buffer builtin)
                (and (boundp 'marginalia-annotators) marginalia-annotators))))
     (unless buffers
       (user-error "No Agent Chat buffers"))
     (consult--multi
-     (list (append (list :name "All Agent Chat" :default t
-                         :annotate #'consult-agent-chat-buffer--annotate
-                         :items (mapcar #'consult--buffer-pair buffers))
-                   consult-agent-chat-source))
+     (list (consult-agent-chat-buffer--session-source "All Agent Chat" buffers t))
      :require-match t
      :prompt "Switch to Agent Chat (all): "
      :history 'consult--buffer-history
