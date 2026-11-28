@@ -294,27 +294,38 @@
        (should (eq agent-chat--session session))
        (should (equal (buffer-string) "Keep this draft"))))))
 
-(ert-deftest agent-chat-history-native-session-hands-off-to-external-backend ()
+(ert-deftest agent-chat-history-native-session-stays-on-configured-backend ()
   (agent-chat--with-test-composer
    (insert "Keep native draft")
-   (let ((session (agent-chat--session-create :buffer (current-buffer)
-                                             :agent 'codex :cwd temporary-file-directory))
-         callback started)
-     (setq agent-chat--session session)
+   (let ((session (agent-chat--session-create
+                   :buffer (current-buffer) :agent 'codex :cwd temporary-file-directory
+                   :client (cons (cons :codex-acp-state 'bridge)
+                                 (acp-make-client :command "fixture"))
+                   :capabilities '((loadSession . t))))
+         callback)
+     (setq agent-chat--session session
+           agent-chat--client-maker-override #'agent-chat--codex-remote-client)
      (cl-letf (((symbol-function 'run-at-time)
                 (lambda (_time _repeat function &rest _) (setq callback function)))
                ((symbol-function 'completing-read)
                 (lambda (&rest _) "App conversation · native"))
                ((symbol-function 'agent-chat--begin-connection)
-                (lambda (agent id)
-                  (should (eq agent-chat--client-maker-override :external))
-                  (setq started (list agent id)))))
+                (lambda (&rest _) (ert-fail "Load must keep the selected backend")))
+               ((symbol-function 'agent-chat--request)
+                (lambda (owner request _success failure &rest _)
+                  (should (eq owner session))
+                  (should (equal (map-elt request :method) "session/load"))
+                  (should (equal (map-nested-elt request '(:params sessionId)) "native"))
+                  (funcall failure '((message . "Bridge load failed")
+                                     (_meta . ((codex-acp-backend . "external"))))))))
        (agent-chat--select-session
         session '(((sessionId . "native") (title . "App conversation")
                    (_meta . ((codex-acp-backend . "external"))))) t)
        (funcall callback)
-       (should (equal started '(codex (:action load :id "native"))))
-       (should (agent-chat--session-stopped session))
+       (should (eq (agent-chat--session-phase session) 'failed))
+       (should-not (agent-chat--session-stopped session))
+       (should (string-match-p "Bridge load failed"
+                               (agent-chat--transcript agent-chat--state t)))
        (should (equal (buffer-string) "Keep native draft"))))))
 
 (ert-deftest agent-chat-history-startup-ignores-disconnected-picker ()
@@ -2781,6 +2792,38 @@ before the client was ever created."
        (should (= 1 (length responses)))
        (should (equal (map-nested-elt (car responses) '(:result outcome optionId)) "reject_once"))
        (should-not (agent-chat--session-permissions session))))))
+
+(ert-deftest agent-chat-native-permission-card-retains-diff-and-expires ()
+  (agent-chat--with-test-composer
+   (let* ((session (agent-chat--session-create :buffer (current-buffer)
+                                               :id "saved" :phase 'ready
+                                               :busy t :emit #'ignore))
+          (request '((id . 0) (method . "session/request_permission")
+                     (params . ((sessionId . "saved")
+                                (toolCall . ((toolCallId . "file-change")
+                                             (title . "Approve Codex file change")))
+                                (options . [((optionId . "accept")
+                                             (kind . "allow_once"))]))))))
+     (setq agent-chat--session session)
+     (cl-letf (((symbol-function 'agent-chat--permission-auto-enqueue) #'ignore)
+               ((symbol-function 'acp-send-response)
+                (lambda (&rest _) (ert-fail "Resolved approvals must not respond again"))))
+       (agent-chat--tool-update
+        session '((toolCallId . "file-change")
+                  (content . [((type . "content")
+                               (content . ((type . "text") (text . "proposed patch"))))])))
+       (agent-chat--incoming-request session request)
+       (let ((entry (seq-find (lambda (row) (eq (plist-get row :role) 'permission))
+                              (agent-chat--state-history agent-chat--state))))
+         (should (string-match-p "proposed patch" (plist-get entry :detail)))
+         (agent-chat--notification
+          session '((method . "session/update")
+                    (params . ((sessionId . "saved")
+                               (update . ((sessionUpdate . "_codex/permission_resolved")
+                                          (requestId . 0)))))))
+         (should (equal (plist-get entry :resolved) "cancelled"))
+         (should-not (agent-chat--session-permissions session))
+         (agent-chat--respond session 0 "accept"))))))
 
 (ert-deftest agent-chat-permission-popup-selects-request-and-exact-decision ()
   (agent-chat--with-test-session

@@ -28,6 +28,11 @@ Run ~M-x agent-chat~. Configure ~agent-chat-agents~ for external ACP agents;
 ~agent-chat-codex-local-backend~ selects the local Codex implementation.
 The Emacs backend uses [[https://github.com/Jamie-Cui/codex-acp.el][codex-acp.el]]
 and its workspace tools. Authenticate the Codex CLI before opening a connection.
+Saved local Codex sessions open through the configured backend. The Emacs
+backend continues Desktop or CLI sessions in their local project under the
+original ID and presents Codex's native approval requests in Emacs.
+TRAMP, general conversations, and existing control-directory threads use
+Emacs workspace tools.
 Magent support is optional and requires its separate package. Its in-process
 client keeps Agent Chat's control plane local, so Magent conversations also work
 in TRAMP projects.

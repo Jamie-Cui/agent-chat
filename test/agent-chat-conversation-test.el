@@ -22,6 +22,7 @@
             '((codex :name "Test" :client-maker
                      (lambda (buf) (acp-make-client :context-buffer buf :command "test-agent")))))
            calls child)
+      (setq agent-chat--client-maker-override (plist-get (alist-get 'codex agent-chat-agents) :client-maker))
       (setf (agent-chat--session-busy source) t)
       (insert "unsent draft")
       (select-window history)
@@ -67,6 +68,7 @@
              (schedule (symbol-function 'run-at-time))
              picker read-choice loaded)
         (insert "keep my draft")
+        (setq agent-chat--client-maker-override (plist-get (alist-get 'codex agent-chat-agents) :client-maker))
         (setf (agent-chat--session-busy source) t)
         (select-window history)
         (unwind-protect
@@ -107,29 +109,40 @@
               (should (equal (with-current-buffer owner (buffer-string)) "keep my draft")))
           (when (buffer-live-p picker) (kill-buffer picker)))))))
 
-(ert-deftest agent-chat-conversation-direct-load-selects-native-backend-only-in-project ()
+(ert-deftest agent-chat-conversation-direct-load-resumes-native-thread-only-in-project ()
   (dolist (thread-cwd '("/work/" "/other/"))
     (with-temp-buffer
       (let* ((state (codex-acp--state-create :initialized t :directory "/work/"
                                              :local-directory "/control/"))
-             (client (list (cons :codex-acp-state state)))
+             (client (list (cons :codex-acp-state state)
+                           (cons :codex-acp-native-directory "/work/")))
              (session (agent-chat--session-create :buffer (current-buffer) :agent 'codex
                                                   :cwd "/work/" :client client
                                                   :capabilities '((loadSession . t))))
-             handed-off)
+             requests)
+        (setf (codex-acp--state-client state) client)
         (setq agent-chat--session session agent-chat--state (agent-chat--state-create))
         (cl-letf (((symbol-function 'acp-send-request) #'codex-acp--request)
+                  ((symbol-function 'codex-acp--session-ready)
+                   (lambda (_state id _model success &rest _)
+                     (funcall success `((sessionId . ,id)))))
                   ((symbol-function 'codex-acp--rpc)
                    (lambda (_ method params success _failure)
-                     (should (equal method "thread/read"))
+                     (push method requests)
                      (should (equal "saved" (map-elt params 'threadId)))
-                     (funcall success `((thread . ((id . "saved") (cwd . ,thread-cwd)))))))
-                  ((symbol-function 'agent-chat--load-native-codex-session)
-                   (lambda (s id) (setq handed-off (list s id)))))
+                     (pcase method
+                       ("thread/read"
+                        (funcall success `((thread . ((id . "saved") (cwd . ,thread-cwd))))))
+                       ("thread/resume"
+                        (funcall success '((thread . ((id . "saved"))))))
+                       (_ (ert-fail method))))))
           (agent-chat--load-session session "saved"))
         (if (equal thread-cwd "/work/")
-            (should (equal handed-off (list session "saved")))
-          (should-not handed-off)
+            (progn
+              (should (equal requests '("thread/resume" "thread/read")))
+              (should (eq (agent-chat--session-phase session) 'ready))
+              (should (equal (agent-chat--session-id session) "saved")))
+          (should (equal requests '("thread/read")))
           (should (eq (agent-chat--session-phase session) 'failed)))))))
 
 (ert-deftest agent-chat-conversation-controls-use-owner-from-either-pane ()

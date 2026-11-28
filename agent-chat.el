@@ -98,8 +98,8 @@
 ;; Starting Codex interactively lists saved sessions alongside New session.
 ;; The source window stays visible until a session is chosen; cancelling a
 ;; new picker releases its hidden buffer and connection.  Local history also
-;; includes native Codex App/CLI sessions from the same project.  Those use
-;; the configured external codex-acp command to retain their native tools.
+;; includes native Codex App/CLI sessions from the same project when
+;; supported by the configured backend.
 ;; Use `agent-chat-open-history' to reopen the picker when the agent
 ;; advertises session/list and session/load.  Client-side filesystem,
 ;; terminal requests remain outside this frontend.
@@ -1483,9 +1483,9 @@ FULL includes every detail without grouping for copying and searching."
   "Backend for new Codex conversations and history in local projects.
 `external' starts the configured `codex-acp' command; `emacs' uses
 `codex-acp.el' and its Emacs workspace tools.  TRAMP projects and general
-conversations always use `codex-acp.el'.  Existing conversations keep the
-backend with which they were started.  Native local sessions selected from
-history use the external command to retain their original Codex tools."
+conversations always use `codex-acp.el'.  History opens saved sessions through
+the configured backend regardless of their source.  Existing conversations
+keep the backend with which they were started."
   :type '(choice (const :tag "External codex-acp" external)
                  (const :tag "Emacs codex-acp.el" emacs))
   :group 'agent-chat)
@@ -1844,13 +1844,7 @@ replaying earlier messages when loading is not advertised."
            (if after-load (funcall after-load)
              (setf (agent-chat--session-phase session) 'ready)
              (agent-chat--refresh-session session))))
-       (lambda (err)
-         (if (and (eq method 'load) (not after-load)
-                  (eq (agent-chat--session-agent session) 'codex)
-                  (map-elt (agent-chat--session-client session) :codex-acp-state)
-                  (listp err) (equal (map-nested-elt err '(_meta codex-acp-backend)) "external"))
-             (agent-chat--load-native-codex-session session id)
-           (agent-chat--connection-error session err)))
+       (lambda (err) (agent-chat--connection-error session err))
        agent-chat-connect-timeout))))
 
 (defun agent-chat--fork-supported-p (session)
@@ -1906,17 +1900,6 @@ replaying earlier messages when loading is not advertised."
               session id (lambda () (agent-chat--fork-settings session (plist-get startup :settings)))))))
        nil agent-chat-connect-timeout))))
 
-(defun agent-chat--load-native-codex-session (session id)
-  "Continue native local Codex session ID using SESSION's external backend.
-Native sessions retain their original Codex tools, which differ from the
-Emacs tools persisted in bridge-created sessions."
-  (when (file-remote-p (agent-chat--session-cwd session))
-    (user-error "Native Codex sessions can only be resumed locally"))
-  (with-current-buffer (agent-chat--session-buffer session)
-    (agent-chat--disconnect session)
-    (setq agent-chat--client-maker-override :external)
-    (agent-chat--begin-connection 'codex (list :action 'load :id id))))
-
 (defun agent-chat--session-title-label (title)
   "Return a plain single-line TITLE, or Untitled when it is absent."
   (let ((text (if (stringp title)
@@ -1940,8 +1923,8 @@ Emacs tools persisted in bridge-created sessions."
       (user-error "Enter a nonblank, single-line session ID"))
     id))
 
-(defun agent-chat--open-session-choice (session id item)
-  "Open the selected ID for SESSION, using the backend metadata from ITEM."
+(defun agent-chat--open-session-choice (session id)
+  "Open the selected ID through SESSION's backend."
   (with-current-buffer (agent-chat--session-buffer session)
     (if (and (eq (plist-get (agent-chat--session-startup session) :action) 'browse)
              agent-chat--startup-pending (zerop (buffer-size)) (null agent-chat--queue)
@@ -1950,10 +1933,7 @@ Emacs tools persisted in bridge-created sessions."
                                              agent-chat--scope id))
         (kill-buffer (agent-chat--session-buffer session))
       (agent-chat--display-session session t)
-      (if (and (eq (agent-chat--session-agent session) 'codex)
-               (equal (map-nested-elt item '(_meta codex-acp-backend)) "external"))
-          (agent-chat--load-native-codex-session session id)
-        (agent-chat--load-session session id)))))
+      (agent-chat--load-session session id))))
 
 (defun agent-chat--select-session (session sessions &optional include-new)
   "Offer SESSION's saved SESSIONS outside the ACP process callback.
@@ -1983,7 +1963,7 @@ Otherwise accept a selection or a literal session ID."
                      (progn (agent-chat--display-session session t)
                             (agent-chat--new-session session))
                    (agent-chat--open-session-choice
-                    session (or (map-elt item 'sessionId) (agent-chat--session-id-input choice)) item))))
+                    session (or (map-elt item 'sessionId) (agent-chat--session-id-input choice))))))
            ((quit user-error)
             (when (agent-chat--live-p session)
               (with-current-buffer (agent-chat--session-buffer session)
@@ -2146,6 +2126,14 @@ With INLINE-IMAGES, retain valid image data in a previewable attachment."
           ("current_mode_update"
            (setf (alist-get 'currentModeId (agent-chat--session-mode session))
                  (map-elt update 'currentModeId)))
+          ("_codex/permission_resolved"
+           (let* ((id (map-elt update 'requestId))
+                  (request (cdr (assoc id (agent-chat--session-permissions session)))))
+             (when request
+               (setf (agent-chat--session-permissions session)
+                     (assoc-delete-all id (agent-chat--session-permissions session)))
+               (agent-chat--permission-auto-forget session request)
+               (agent-chat--permission-entry session request "cancelled"))))
           ("config_option_update"
            (setf (agent-chat--session-config-options session) (map-elt update 'configOptions)))
           ("session_info_update"
@@ -2169,7 +2157,10 @@ With INLINE-IMAGES, retain valid image data in a previewable attachment."
   "Update the visible permission REQUEST in SESSION; RESOLVED is its result."
   (with-current-buffer (agent-chat--session-buffer session)
     (let* ((id (map-elt request 'id))
-           (tool (map-nested-elt request '(params toolCall)))
+           (requested (map-nested-elt request '(params toolCall)))
+           (tool (or (alist-get (map-elt requested 'toolCallId) (agent-chat--session-tools session)
+                                nil nil #'equal)
+                     requested))
            (entry (seq-find (lambda (item) (and (eq (plist-get item :role) 'permission)
                                               (equal (plist-get item :request-id) id)))
                             (agent-chat--state-history agent-chat--state))))
@@ -2178,7 +2169,7 @@ With INLINE-IMAGES, retain valid image data in a previewable attachment."
                           :options nil :resolved nil))
         (setf (agent-chat--state-history agent-chat--state)
               (append (agent-chat--state-history agent-chat--state) (list entry))))
-      (setf (plist-get entry :text) (or (map-elt tool 'title) "Approval required")
+      (setf (plist-get entry :text) (or (map-elt requested 'title) "Approval required")
             (plist-get entry :detail) (agent-chat--tool-detail tool)
             (plist-get entry :options) (append (map-nested-elt request '(params options)) nil)
             (plist-get entry :resolved) resolved)
@@ -3876,6 +3867,15 @@ Pending prompts stay queued until explicitly continued."
             (when (buffer-live-p buffer)
               (with-current-buffer buffer (agent-chat--publish)))))))
 
+(defun agent-chat--configured-client-maker (agent config remote scope)
+  "Return AGENT's client maker from CONFIG for REMOTE and SCOPE."
+  (or (and (eq scope 'host) (plist-get config :general-client-maker))
+      (and remote (plist-get config :remote-client-maker))
+      (and (eq agent 'codex) (not remote) (eq scope 'directory)
+           (eq agent-chat-codex-local-backend 'emacs)
+           #'agent-chat--codex-remote-client)
+      (plist-get config :client-maker)))
+
 (defun agent-chat--begin-connection (agent &optional startup)
   "Create AGENT's client using the explicit STARTUP action plist.
 Actions are new, select, browse, load and fork; load/fork also carry :id."
@@ -3883,14 +3883,7 @@ Actions are new, select, browse, load and fork; load/fork also carry :id."
          (remote (file-remote-p default-directory))
          (maker (unless (eq agent-chat--client-maker-override :external)
                   (or agent-chat--client-maker-override
-                      (and (eq agent-chat--scope 'host)
-                           (plist-get config :general-client-maker))
-                      (and remote (plist-get config :remote-client-maker))
-                      (and (eq agent 'codex) (not remote)
-                           (eq agent-chat--scope 'directory)
-                           (eq agent-chat-codex-local-backend 'emacs)
-                           #'agent-chat--codex-remote-client)
-                      (plist-get config :client-maker))))
+                      (agent-chat--configured-client-maker agent config remote agent-chat--scope))))
          (session (agent-chat--session-create
                    :buffer (current-buffer) :agent agent :cwd default-directory
                    :startup (or startup '(:action new)))))
@@ -3902,7 +3895,7 @@ Actions are new, select, browse, load and fork; load/fork also carry :id."
     (condition-case err
         (progn
           (when (and remote (eq agent-chat--client-maker-override :external))
-            (user-error "Native Codex sessions can only be resumed locally"))
+            (user-error "External command agents require a TRAMP client factory"))
           (when (and remote (not (or (plist-get config :remote-client-maker)
                                     (and maker (plist-get config :remote)))))
             (user-error "Agent %s does not support TRAMP projects" agent))
@@ -3960,11 +3953,12 @@ SCOPE `host' ignores the directory but retains the complete connection prefix."
      (remote (list remote (file-name-as-directory (expand-file-name (file-local-name directory) "/"))))
      (t (file-name-as-directory (file-truename directory))))))
 
-(defun agent-chat--workspace-buffer (directory &optional agent scope session-id)
+(defun agent-chat--workspace-buffer (directory &optional agent scope session-id backend)
   "Find the most recently used conversation for DIRECTORY, AGENT and SCOPE.
 SCOPE defaults to `directory'; general conversations use `host'.
 Project conversations and general conversations are never mixed.
-When SESSION-ID is supplied, match only its open session or load attempt."
+When SESSION-ID is supplied, match only its open session or load attempt.
+When BACKEND is supplied, match only conversations using that backend."
   (let* ((scope (or scope 'directory))
          (root (agent-chat--workspace-key directory scope)))
     (seq-find
@@ -3975,6 +3969,7 @@ When SESSION-ID is supplied, match only its open session or load attempt."
                      (cwd (agent-chat--session-cwd session)))
            (and (eq scope agent-chat--scope)
                 (or (not agent) (eq agent (agent-chat--session-agent session)))
+                (or (not backend) (eq backend agent-chat--client-maker-override))
                 (or (null session-id)
                     (and (agent-chat--live-p session)
                          (equal session-id
@@ -4097,8 +4092,7 @@ Display with `pop-to-buffer', respecting `display-buffer-alist'."
                        ((memq action '(select browse))
                         (setf (agent-chat--session-phase session) 'connecting)
                         (agent-chat--list-history session nil (eq action 'select)))
-                       ((and (eq action 'load)
-                             (eq agent-chat--client-maker-override :external))
+                       ((eq action 'load)
                         (agent-chat--restart-connection startup))))))
                 (agent-chat--redraw))
               existing)
@@ -4128,8 +4122,12 @@ prompt for an agent instead."
                   nil t))))
 
 (defun agent-chat--reuse-saved-session (directory agent scope id)
-  "Show AGENT's existing session ID in DIRECTORY and SCOPE, if any."
-  (when-let* ((buffer (agent-chat--workspace-buffer directory agent scope id)))
+  "Show AGENT's saved session ID already open through the configured backend."
+  (when-let* ((backend (or (agent-chat--configured-client-maker
+                           agent (alist-get agent agent-chat-agents)
+                           (file-remote-p directory) scope)
+                          :external))
+              (buffer (agent-chat--workspace-buffer directory agent scope id backend)))
     (pop-to-buffer buffer)
     (with-current-buffer buffer
       (when-let* ((retry (agent-chat--retry-load-startup agent-chat--session)))
