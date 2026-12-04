@@ -96,9 +96,8 @@ Agent Chat. These are setup commands; keep them out of the normal init file.
 A conversation opens as two native windows: read-only messages above an
 editable draft. They form an atomic window group. Use normal Emacs window
 commands to navigate, hide or maximize the pair; hiding retains the session
-and draft. Window placement and additional window keys belong to your config.
-Creating a conversation from either pane reuses the pair while the previous
-conversation continues in the background. Killing either conversation buffer
+and draft. Emacs chooses window placement. Creating a conversation leaves the
+previous session running in the background. Killing either conversation buffer
 closes the session and replaces each visible pair with one ordinary window.
 It shows the last non-conversation buffer in the draft window's history,
 falling back to ~*scratch*~. Cancelling a close keeps the pair and its draft.
@@ -116,36 +115,22 @@ These operations preserve session data, connections and drafts. Callers choose
 placement without editing window metadata. Window-exchange integrations should
 use the view API; exchanging individual panes bypasses the display action.
 
-To reuse a visible conversation area, add ~agent-chat-display-buffer~ as a
-display action. It first reuses the target conversation's window on the
-selected frame, then another visible conversation's window. If neither exists,
-it creates a view using ~display-buffer-in-direction~ and your action alist.
-For example, this rule opens new views on the right at half the frame width:
-
-#+begin_src emacs-lisp
-(add-to-list 'display-buffer-alist
-             '((derived-mode . agent-chat-mode)
-               agent-chat-display-buffer
-               (direction . right)
-               (window . root)
-               (window-width . 0.5)))
-#+end_src
-
-The package does not install this rule. Placement options apply when creating
-a view; reusing one preserves its position and size. ~display-buffer~ keeps
-focus unchanged, while ~pop-to-buffer~ selects the conversation's draft window.
+Use Emacs display actions directly to configure window placement for commands
+that call ~pop-to-buffer~. The view module attaches the message and draft pair
+in the window Emacs chooses.
 
 Consult (~M-x consult-agent-chat-buffer~) lists all live conversations. It
 shows the current project's sessions first. Outside a project, it shows general
 sessions on the current host first. Actions comes next, followed by other
 projects and the remaining conversations with no project. Each group lists
 sessions in most recently used order. ~M-x consult-agent-chat-buffer-all~ lists the same live
-conversations in a single group. Both commands show one entry per conversation
-and preview both panes.
-Both pickers reuse a native conversation view even without a display rule;
-when no view exists, they open one below the frame's main window. Your
-~display-buffer-alist~ rules take precedence for previews and final selection.
-Cancelling restores the original layout, focus and reading positions.
+conversations in a single group. Both commands show one entry per conversation.
+From either pane of an Agent Chat view, they preview read-only messages in the
+history pane. From an ordinary window, they preview in that window. Cancelling
+restores the original buffer and its reading position.
+Confirming a selection uses Consult's buffer switch. By default it opens the
+conversation in the window where the picker started, including when the same
+conversation is already visible elsewhere.
 Their columns show the buffer name, session title and status.  Missing titles
 show as Untitled; long titles are abbreviated.  Status shares the header's
 running, approval, connection and queue information.
@@ -178,8 +163,10 @@ cursor and scroll positions.  Incoming messages follow the end only when
 the reader was already at the bottom.  An active selection defers message
 refresh until selection ends, so copying remains stable.
 
-With Evil enabled, normal-state ~RET~ sends or queues the draft and
-insert-state ~RET~ adds a newline. Use ~M-x agent-chat-submit~ to submit from any editing setup.  Message ~RET~ activates the link or control at point.  ~?~ opens
+In Evil, normal-state ~RET~ sends or queues the draft when point is on
+ordinary text.  Insert-state ~RET~ adds a newline there.  Use
+~C-c C-j~ or ~M-x agent-chat-submit~ to submit from any editing setup.  In the message
+pane, ~RET~ activates the link or control at point.  ~?~ opens
 conversation actions, and ~C-c C-c~ interrupts from either pane.  ~C-g~
 returns Evil editing states to normal; use normal window commands to hide the view.
 Conversation commands also work through ~M-x~ from either pane.  Settings,
@@ -188,19 +175,29 @@ the owning conversation without moving the reading cursor.  Inserting a file,
 skill or clipboard image selects the draft at its saved insertion point.
 Menus retain their originating session and reject actions after it reconnects.
 
+After interruption finishes, use ~? c~, ~/continue~ or ~M-x agent-chat-continue~
+to ask the agent to continue the task in a new turn in the same session. This
+works with an empty queue.
+
+~C-c C-s~ or ~? s~ acts on the first queued prompt. During a steerable Codex
+turn, it adds the prompt to that turn. When the session is idle, it starts a
+new turn with that prompt. An interrupted or failed queue can be sent one
+prompt at a time this way. A flowing queue still sends automatically in order.
+
+In the draft, Emacs yank, Evil ~p~ / ~P~, and ~C-c C-y~ attach supported
+clipboard images.  Click a thumbnail or press ~RET~ on it to open a zoomable
+preview.  ~C-c C-v~ also previews the attachment at point.
+
 The ~?~ menu groups actions into Conversation, Sessions, Input queue,
 Settings / connection, and Permissions.  ~m~ chooses a model and then offers
 its reasoning effort; ~o~ opens all advertised settings.  The menu shows the
 current model, backend permission mode, frontend bypass state, pending approval
 count and queued prompt count.  Settings stay visible but disabled while a
-turn runs or no choices are available.  Queue resume is enabled only for a
-paused, nonempty queue on a ready connection.  Authentication appears only
-when applicable.
+turn runs or no choices are available.  Authentication appears only when applicable.
 
-Use ~l~ for saved sessions, including entering a session ID; the duplicate
-~s~ entry has been removed.  ~Q~ opens the input queue, where ~d~ withdraws,
-~e~ edits, ~s~ steers, ~r~ resumes and ~c~ clears pending prompts.  Clearing
-the queue is no longer a main-menu action.  Native window commands still
+Use ~? l~ for saved sessions, including entering a session ID.  ~? Q~ opens the
+input queue, where ~d~ withdraws, ~e~ edits, ~s~ steers the selected prompt into
+the active turn, and ~c~ clears pending prompts. Native window commands
 move between messages and the draft; ~agent-chat-browse-history~ and
 ~agent-chat-focus-prompt~ remain available through ~M-x~.
 
@@ -218,6 +215,12 @@ sessions for the current workspace.  Use ~/load SESSION-ID~ to skip the
 picker.  An open session reuses its buffer, including while it is running.
 Backends that advertise only ~session/resume~ continue the saved context without
 replaying earlier messages; the new view explicitly notes this limitation.
+
+~C-c C-w~ or ~? w~ changes the working directory of an idle Emacs Codex session
+on the same host. The conversation keeps its ID, history, and draft. If prompts
+are queued, confirm moving them to the chosen directory. After the switch,
+send or steer them with ~C-c C-s~. Directory grants and permission bypass
+must be granted again for the new workspace.
 
 ~C-c C-f~, ~? f~, ~/fork~ or ~M-x agent-chat-fork~ branches a conversation into a
 new persistent session with the same backend, workspace, scope, model and effort.

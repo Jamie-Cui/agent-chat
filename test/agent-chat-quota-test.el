@@ -62,6 +62,37 @@
     (should (equal (agent-chat-quota--label) "Remaining 15m 0% · 1w 41%"))
     (should (eq 'error (get-text-property 0 'face (agent-chat-quota--label))))))
 
+(ert-deftest agent-chat-quota-header-follows-current-model-group ()
+  (with-temp-buffer
+    (let* ((model-option
+            (list '(category . "model") (cons 'currentValue "gemini-4-neon")
+                  '(options . [((value . "gemini-4-neon") (name . "Gemini 4 Neon"))
+                               ((value . "claude-opus-5-5") (name . "Claude Opus 5.5"))])))
+           (gemini '((limitId . "gemini") (limitName . "Gemini Models")
+                     (primary . ((usedPercent . 20) (windowDurationMins . 300)))
+                     (secondary . ((usedPercent . 30) (windowDurationMins . 10080)))))
+           (third-party '((limitId . "3p") (limitName . "Claude and GPT models")
+                          (primary . ((usedPercent . 40) (windowDurationMins . 300)))
+                          (secondary . ((usedPercent . 60) (windowDurationMins . 10080))))))
+      (setq agent-chat--session (agent-chat--session-create :config-options (vector model-option))
+            agent-chat-quota--client
+            (list (cons :account-quota-reader #'ignore)
+                  (cons :account-quota-group-for-model
+                        (lambda (model)
+                          (pcase model
+                            ("Gemini 4 Neon" "gemini")
+                            ("Claude Opus 5.5" "3p"))))))
+      (agent-chat-quota--accept
+       `((rateLimits . ,gemini)
+         (rateLimitsByLimitId . (("gemini" . ,gemini) ("3p" . ,third-party)))) t)
+      (should (equal (agent-chat-quota--label) "Gemini Models · Remaining 5h 80% · 1w 70%"))
+      (setf (alist-get 'currentValue model-option) "claude-opus-5-5")
+      (should (equal (agent-chat-quota--label) "Claude and GPT models · Remaining 5h 60% · 1w 40%"))
+      (dolist (name '("Gemini Models" "Claude and GPT models"))
+        (should (string-search name (agent-chat-quota--tooltip))))
+      (setf (alist-get 'currentValue model-option) "unknown-model")
+      (should (equal (agent-chat-quota--label) "Remaining —")))))
+
 (ert-deftest agent-chat-quota-partial-bucket-push-preserves-other-buckets ()
   (with-temp-buffer
     (setq agent-chat-quota--client '(fixture))

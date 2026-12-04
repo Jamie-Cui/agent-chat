@@ -34,9 +34,14 @@
 (require 'project)
 (require 'seq)
 (require 'agent-chat)
+(declare-function consult--buffer-action "consult" (buffer &optional norecord))
 (declare-function consult--buffer-pair "consult" (buffer))
+(declare-function consult--buffer-preview "consult" ())
 (declare-function consult--multi "consult" (sources &rest options))
+(declare-function consult--original-window "consult" ())
+(defvar consult--buffer-display)
 (defvar consult--buffer-history)
+(defvar consult-preview-excluded-buffers)
 
 (defvar marginalia-annotators)
 
@@ -58,47 +63,78 @@
      (with-current-buffer buffer (derived-mode-p 'agent-chat-mode)))
    (buffer-list)))
 
+(defun consult-agent-chat-buffer--preview-text (buffer window)
+  "Render a read-only message snapshot from BUFFER for WINDOW."
+  (with-current-buffer buffer
+    (if (and agent-chat--state (agent-chat--state-history agent-chat--state))
+        (let ((agent-chat--render-cache nil)
+              (agent-chat--render-block-cache agent-chat--render-block-cache)
+              (agent-chat--code-cache nil)
+              (agent-chat-render-math nil)
+              (agent-chat-render-mermaid nil))
+          (agent-chat--join-history-lines (agent-chat--history-lines window) t))
+      "No messages yet.")))
+
 (defun consult-agent-chat-buffer--state ()
-  "Preview native conversation views and restore the layout on cancellation.
-Respect `display-buffer-alist' for previews and the final selection.
-Otherwise reuse a view, or open one below the frame's main window.
-Capture the layout at Consult's `setup', after the minibuffer is active;
-restore views during `preview' or `exit', preserving the live input."
-  (let ((display-action '(agent-chat-display-buffer
-                          (direction . below) (window . main)))
-        configuration positions preview)
-    (cl-labels
-        ((restore ()
-           (when preview
-             ;; Keep input and point while restoring this minibuffer's origin.
-             (set-window-configuration configuration nil t)
-             (agent-chat-view-maintain-frame (window-configuration-frame configuration))
-             (dolist (entry positions)
-               (when (window-live-p (car entry))
-                 (set-window-point (car entry) (cadr entry))
-                 (set-window-start (car entry) (caddr entry) t)))
-             (setq preview nil))))
-      (lambda (action candidate)
-        (let ((buffer (and candidate (get-buffer candidate))))
-          (pcase action
-            ('setup
-             (setq configuration (current-window-configuration)
-                   positions
-                   (mapcar (lambda (window)
-                             (list window (window-point window) (window-start window)))
-                           (window-list nil 'no-minibuffer))))
-            ('preview
-             (if (buffer-live-p buffer)
-                 (progn
-                   (setq preview t)
-                   (display-buffer buffer display-action))
-               (restore)))
-            ('exit (restore))
-            ('return
-             (when candidate
-               (unless (buffer-live-p buffer)
-                 (user-error "The selected Agent Chat buffer no longer exists"))
-               (pop-to-buffer buffer display-action)))))))))
+  "Preview a transcript, then switch buffers using Consult's display function."
+  (let ((native-preview (consult--buffer-preview))
+        window history preview restore-history)
+    (lambda (action candidate)
+      (pcase action
+        ('setup
+         (setq window (consult--original-window)
+               history (cadr (agent-chat-view--panes window))))
+        ('preview
+         (let ((buffer (and candidate (get-buffer candidate)))
+               (target (or history window)))
+           (if (and (window-live-p target)
+                    (buffer-live-p buffer)
+                    (not (buffer-match-p consult-preview-excluded-buffers buffer)))
+               (let ((text (consult-agent-chat-buffer--preview-text buffer target)))
+                 (unless (buffer-live-p preview)
+                   (setq preview (generate-new-buffer " *Agent Chat preview*"))
+                   (with-current-buffer preview
+                     (special-mode)
+                     (when history (setq-local mode-line-format nil))))
+                 (with-current-buffer preview
+                   (let ((inhibit-read-only t))
+                     (erase-buffer)
+                     (insert text)
+                     (set-buffer-modified-p nil))
+                   (goto-char (point-max)))
+                 (if history
+                     (unless restore-history
+                       (setq restore-history (agent-chat-view-preview history preview)))
+                   (funcall native-preview 'preview preview))
+                 (when (eq (window-buffer target) preview)
+                   (set-window-point target (with-current-buffer preview (point-max)))
+                   (with-selected-window target (recenter -1))))
+             (if history
+                 (when restore-history
+                   (funcall restore-history)
+                   (setq restore-history nil))
+               (when preview (funcall native-preview 'preview nil))))))
+        ('exit
+         (if history
+             (when restore-history
+               (funcall restore-history)
+               (setq restore-history nil))
+           (when (window-live-p window)
+             (when (eq (window-buffer window) preview)
+               (funcall native-preview 'preview nil))
+             (funcall native-preview 'exit nil))))
+        ('return
+         (unless history (funcall native-preview 'return nil))
+         (when (buffer-live-p preview) (kill-buffer preview))
+         (when candidate
+           (unless (buffer-live-p candidate)
+             (user-error "The selected Agent Chat buffer no longer exists"))
+           (if-let* (((eq consult--buffer-display #'switch-to-buffer))
+                     ((not switch-to-buffer-obey-display-actions))
+                     (panes (agent-chat-view--panes (selected-window))))
+               (select-window (agent-chat-view-show candidate (car panes)))
+             (consult--buffer-action candidate)
+             (with-current-buffer candidate (agent-chat--redraw)))))))))
 
 (defvar consult-agent-chat-source
   `(:name "Agent Chat"

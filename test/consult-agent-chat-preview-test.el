@@ -1,4 +1,4 @@
-;;; consult-agent-chat-preview-test.el --- Native conversation previews -*- lexical-binding: t; no-byte-compile: t; -*-
+;;; consult-agent-chat-preview-test.el --- Transcript previews and native selection -*- lexical-binding: t; no-byte-compile: t; -*-
 
 (require 'ert)
 (require 'ert-x)
@@ -7,18 +7,14 @@
 (require 'vertico)
 
 (defmacro consult-agent-chat-preview-test--with-buffers (&rest body)
-  "Run BODY with offline conversations and a caller-selected display window."
+  "Run BODY with offline conversations and native buffer switching."
   (declare (indent 0) (debug t))
   `(save-window-excursion
      (let* ((first (generate-new-buffer " *consult-preview-first*"))
             (second (generate-new-buffer " *consult-preview-second*"))
             (source (generate-new-buffer " *consult-preview-source*"))
-            (target (selected-window))
-            ;; Use the chosen window, without assuming a right-hand layout.
-            (display-buffer-alist
-             (list (list '(derived-mode . agent-chat-mode)
-                         (lambda (buffer _alist)
-                           (agent-chat-view-show buffer target t)))))
+            (display-buffer-alist nil)
+            (switch-to-buffer-obey-display-actions nil)
             (agent-chat-render-math nil)
             (agent-chat-render-mermaid nil)
             (agent-chat-stream-refresh-interval 0))
@@ -31,7 +27,9 @@
                (with-current-buffer buffer
                  (agent-chat-mode)
                  (agent-chat--attach (agent-chat--state-create) nil "Preview test")
-                 (insert (if (eq buffer first) "First draft" "Second draft"))))
+                 (insert (if (eq buffer first) "First draft" "Second draft"))
+                 (agent-chat--append agent-chat--state 'assistant
+                                     (if (eq buffer first) "First message" "Second message"))))
              ,@body)
          (dolist (buffer (list first second source))
            (when (buffer-live-p buffer)
@@ -41,35 +39,68 @@
 (ert-deftest consult-agent-chat-preview-cancel-restores-source-layout ()
   (consult-agent-chat-preview-test--with-buffers
     (let ((configuration (current-window-configuration))
-          (state (funcall (plist-get consult-agent-chat-source :state))))
+          (state (funcall (plist-get consult-agent-chat-source :state)))
+          (origin (selected-window)))
       (funcall state 'setup nil)
       (funcall state 'preview first)
-      (should (= (length (window-list)) 2))
-      (funcall state 'preview second)
-      (should (= (length (window-list)) 2))
-      (funcall state 'exit nil)
-      (funcall state 'return nil)
+      (let ((preview (window-buffer origin)))
+        (should (eq (selected-window) origin))
+        (should (= (length (window-list)) 1))
+        (with-current-buffer preview
+          (should buffer-read-only)
+          (should (eq (null mode-line-format)
+                      (null (buffer-local-value 'mode-line-format source))))
+          (should (string-search "First message" (buffer-string)))
+          (should-not (string-search "First draft" (buffer-string))))
+        (funcall state 'preview second)
+        (should (eq (window-buffer origin) preview))
+        (should (= (length (window-list)) 1))
+        (with-current-buffer preview
+          (should (string-search "Second message" (buffer-string))))
+        (funcall state 'exit nil)
+        (funcall state 'return nil)
+        (should-not (buffer-live-p preview)))
+      (should (eq (window-buffer origin) source))
       (should (compare-window-configurations configuration (current-window-configuration)))
       (should (buffer-live-p first))
       (should (buffer-live-p second)))))
 
 (ert-deftest consult-agent-chat-preview-cancel-restores-either-pane-and-draft ()
   (consult-agent-chat-preview-test--with-buffers
-    (let* ((prompt (display-buffer first))
+    (let* ((prompt (agent-chat-view-show first))
            (history (get-buffer-window (buffer-local-value 'agent-chat--history-buffer first))))
       (dolist (from (list prompt history))
         (select-window from)
         (set-window-point prompt 4)
         (let ((configuration (current-window-configuration))
               (previous (copy-tree (window-prev-buffers prompt)))
+              (messages (window-buffer history))
               (state (funcall (plist-get consult-agent-chat-source :state))))
           (funcall state 'setup nil)
-          (funcall state 'preview second)
-          (funcall state 'preview nil)
-          (funcall state 'exit nil)
+          (unwind-protect
+              (progn
+                (funcall state 'preview first)
+                (should (agent-chat-view--previewing-p history))
+                (with-current-buffer (window-buffer history)
+                  (should-not mode-line-format)
+                  (should (string-search "First message" (buffer-string))))
+                (funcall state 'preview second)
+                (agent-chat-view-maintain-frame (selected-frame))
+                (with-current-buffer first (agent-chat--redraw))
+                (should (agent-chat-view--previewing-p history))
+                (with-current-buffer (window-buffer history)
+                  (should (string-search "Second message" (buffer-string)))
+                  (should-not (string-search "First message" (buffer-string))))
+                (should (eq (window-buffer prompt) first))
+                (should (= (window-point prompt) 4))
+                (should (window-dedicated-p history))
+                (should (eq (window-atom-root history) (window-parent prompt)))
+                (should (= (length (window-list)) 2)))
+            (funcall state 'preview nil)
+            (funcall state 'exit nil))
           (should (eq (selected-window) from))
           (should (eq (window-buffer prompt) first))
-          (should (eq (agent-chat-owner (window-buffer history)) first))
+          (should (eq (window-buffer history) messages))
           (should (= (window-point prompt) 4))
           (should (equal (window-prev-buffers prompt) previous))
           (should (compare-window-configurations configuration (current-window-configuration))))))))
@@ -93,37 +124,34 @@
       (should-error (funcall state 'return second) :type 'user-error)
       (should (eq (window-buffer) source)))))
 
-(ert-deftest consult-agent-chat-preview-default-reuses-one-view-and-cancels ()
+(ert-deftest consult-agent-chat-preview-default-keeps-source-window-and-cancels ()
   (consult-agent-chat-preview-test--with-buffers
     (let ((display-buffer-alist nil)
           (origin (selected-window))
           (configuration (current-window-configuration))
-          (state (consult-agent-chat-buffer--state))
-          prompt history)
+          (state (consult-agent-chat-buffer--state)))
       (funcall state 'setup nil)
-      (dolist (candidate (list first second first second first second))
+      (dolist (candidate (list first second first second))
         (funcall state 'preview candidate)
-        ;; Include the normal window-change boundary in this regression.
         (agent-chat-view-maintain-frame (selected-frame))
-        (unless prompt
-          (setq prompt (get-buffer-window candidate)
-                history (window-parameter prompt 'agent-chat-history-window)))
-        (should (eq (get-buffer-window candidate) prompt))
-        (should (eq (agent-chat-owner (window-buffer history)) candidate))
-        (should-not (get-buffer-window (if (eq candidate first) second first)))
-        (should (= (length (window-list)) 3))
+        (should-not (get-buffer-window first))
+        (should-not (get-buffer-window second))
+        (should (= (length (window-list)) 1))
         (should (eq (selected-window) origin))
-        (should (eq (window-buffer origin) source)))
+        (should (with-current-buffer (window-buffer origin)
+                  (derived-mode-p 'special-mode))))
       (should (equal (with-current-buffer first (buffer-string)) "First draft"))
       (should (equal (with-current-buffer second (buffer-string)) "Second draft"))
       (funcall state 'exit nil)
       (funcall state 'return nil)
       (should (compare-window-configurations configuration (current-window-configuration))))))
 
-(ert-deftest consult-agent-chat-preview-default-return-selects-draft ()
+(ert-deftest consult-agent-chat-preview-return-obeys-base-display-action ()
   (dolist (preview '(nil t))
     (consult-agent-chat-preview-test--with-buffers
       (let ((display-buffer-alist nil)
+            (switch-to-buffer-obey-display-actions t)
+            (display-buffer-base-action '(display-buffer-same-window))
             (origin (selected-window))
             (state (consult-agent-chat-buffer--state)))
         (when preview
@@ -137,23 +165,25 @@
         (funcall state 'return second)
         (should (eq (current-buffer) second))
         (should (eq (selected-window) (get-buffer-window second)))
-        (should (eq (window-buffer origin) source))
-        (should (= (length (window-list)) 3))
+        (should (eq (selected-window) origin))
+        (should (eq (window-buffer origin) second))
+        (should (= (length (window-list)) 2))
         (should (window-live-p
                  (window-parameter (selected-window) 'agent-chat-history-window)))
         (should-not (get-buffer-window first))))))
 
-(defun consult-agent-chat-preview-test--pick (finish)
+(defun consult-agent-chat-preview-test--pick (finish &optional already-visible)
   "Exercise the real picker, ending with FINISH: cancel, session or action.
-Only workspace membership and new-session creation are stubbed.  Consult,
+Candidate discovery and new-session creation are stubbed.  Consult,
 Vertico, the command loop, minibuffer and native views remain real.
 Keep global minor modes enabled with their hooks in a live Emacs session."
   (consult-agent-chat-preview-test--with-buffers
-    ;; A non-first origin catches lost `minibuffer-selected-window' even when
-    ;; the input buffer itself survives: Consult's fallback would pick left.
-    (select-window (split-window-right))
-    (setq target (selected-window))
-    (let* ((origin target)
+    (let* ((left (selected-window))
+           (right (split-window-right))
+           (existing (when already-visible (agent-chat-view-show second right)))
+           ;; A non-first origin catches lost `minibuffer-selected-window'.
+           (origin (select-window (if already-visible left right)))
+           (window-count (length (window-list nil 'no-minibuffer)))
            (configuration (current-window-configuration))
            (source-point (point))
            (source-start (window-start origin))
@@ -201,7 +231,14 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
                                     :scroll (eq minibuffer-scroll-window origin)
                                     :next (key-binding (kbd "C-n"))
                                     :previous (key-binding (kbd "C-p"))
-                                    :shown (agent-chat-owner (window-buffer origin)))
+                                    :windows (length (window-list nil 'no-minibuffer))
+                                    :shown (when (with-current-buffer (window-buffer origin)
+                                                   (derived-mode-p 'special-mode))
+                                             (with-current-buffer (window-buffer origin)
+                                               (if (string-search "First message" (buffer-string))
+                                                   first
+                                                 (and (string-search "Second message" (buffer-string))
+                                                      second)))))
                               snapshots))
                            (move (key)
                              (ert-simulate-command (list (key-binding (kbd key)) 1))
@@ -247,6 +284,7 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
           (should (plist-get entry property)))
         (should (eq (plist-get entry :next) #'vertico-next))
         (should (eq (plist-get entry :previous) #'vertico-previous))
+        (should (= (plist-get entry :windows) window-count))
         (should (eq (plist-get entry :shown)
                     (pcase (plist-get entry :index) (0 first) (1 second) (_ nil)))))
       (should (zerop (minibuffer-depth)))
@@ -259,7 +297,11 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
          (should (eq (current-buffer) second))
          (should (eq (selected-window) origin))
          (should (eq (window-buffer origin) second))
-         (should (= (length (window-list)) 3)))
+         (should (= (length (window-list)) (1+ window-count)))
+         (when existing
+           (should (eq (window-buffer existing) second))
+           (should (eq (agent-chat-owner (window-buffer (window-prev-sibling existing)))
+                       second))))
         ((or 'cancel 'action)
          (should (eq cancelled (eq finish 'cancel)))
          (should (equal created (and (eq finish 'action) (list (list source origin 0)))))
@@ -276,8 +318,36 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
 (ert-deftest consult-agent-chat-preview-minibuffer-confirms-session ()
   (consult-agent-chat-preview-test--pick 'session))
 
+(ert-deftest consult-agent-chat-preview-minibuffer-confirms-in-left-when-chat-visible-on-right ()
+  (consult-agent-chat-preview-test--pick 'session t))
+
 (ert-deftest consult-agent-chat-preview-minibuffer-confirms-action ()
   (consult-agent-chat-preview-test--pick 'action))
+
+(ert-deftest consult-agent-chat-preview-does-not-import-candidates ()
+  (skip-unless noninteractive)
+  (require 'perspective)
+  (skip-unless (not persp-mode))
+  (let ((persp-suppress-no-prefix-key-warning t))
+    (unwind-protect
+        (progn
+          (persp-mode 1)
+          (consult-agent-chat-preview-test--with-buffers
+            (persp-switch "Agent Chat preview source")
+            (switch-to-buffer source)
+            (let ((state (consult-agent-chat-buffer--state))
+                  (members (copy-sequence (persp-current-buffers))))
+              (funcall state 'setup nil)
+              (funcall state 'preview second)
+              (should (equal (persp-current-buffers) members))
+              (funcall state 'exit nil)
+              (should (equal (persp-current-buffers) members))
+              (funcall state 'return second)
+              (should (eq (window-buffer) second))
+              (should (persp-is-current-buffer second))
+              (should (persp-is-current-buffer
+                       (buffer-local-value 'agent-chat--history-buffer second))))))
+      (persp-mode -1))))
 
 (provide 'consult-agent-chat-preview-test)
 ;;; consult-agent-chat-preview-test.el ends here

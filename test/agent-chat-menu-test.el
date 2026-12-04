@@ -44,8 +44,9 @@
               (should (equal (transient-scope 'agent-chat-help) (cons owner session)))
               (dolist (key '("m" "o" "p"))
                 (should (eq (not (null (oref (agent-chat-menu-test-suffix key) inapt))) busy)))
-              (dolist (key '("P" "R" "!" "f"))
+              (dolist (key '("P" "!" "f"))
                 (should-not (oref (agent-chat-menu-test-suffix key) inapt)))
+              (should (eq (not (null (oref (agent-chat-menu-test-suffix "s") inapt))) busy))
               (transient--show)
               (with-current-buffer transient--buffer-name
                 (dolist (label '("Model: Test model" "Mode: Ask" "Bypass: ON"
@@ -57,23 +58,40 @@
   (agent-chat-native-with-view
     (let ((session (agent-chat-conversation-test-session owner)))
       (agent-chat-menu-test-with-menu
-        (dolist (key '("m" "o" "p" "P" "R" "$" "z" "u"))
+        (dolist (key '("c" "m" "o" "p" "P" "w" "$" "z" "u"))
           (should (oref (agent-chat-menu-test-suffix key) inapt))))
       (setq agent-chat--queue (list (list :id 1 :draft "Pending")))
-      ;; A flowing queue needs no resume; cancellation also forbids resuming.
+      ;; An idle queue can send its head explicitly, until cancellation starts.
       (agent-chat-menu-test-with-menu
-        (should (oref (agent-chat-menu-test-suffix "R") inapt)))
+        (should-not (oref (agent-chat-menu-test-suffix "s") inapt)))
       (setq agent-chat--queue-paused "Interrupted")
       (setf (agent-chat--session-cancelling session) t)
       (agent-chat-menu-test-with-menu
-        (should (oref (agent-chat-menu-test-suffix "R") inapt))
+        (should (oref (agent-chat-menu-test-suffix "s") inapt))
         (should (oref (agent-chat-menu-test-suffix "!") inapt)))
       ;; Once enabled, bypass must remain switchable off even during recovery.
       (setq agent-chat--permission-bypass-session session)
       (setf (agent-chat--session-phase session) 'failed)
       (agent-chat-menu-test-with-menu
         (should-not (oref (agent-chat-menu-test-suffix "!") inapt))
-        (should (oref (agent-chat-menu-test-suffix "R") inapt))))))
+        (should (oref (agent-chat-menu-test-suffix "s") inapt))))))
+
+(ert-deftest agent-chat-menu-continue-available-after-cancellation-with-empty-queue ()
+  (agent-chat-native-with-view
+    (let ((session (agent-chat-conversation-test-session owner)))
+      (setf (agent-chat--state-status agent-chat--state) 'cancelled
+            (agent-chat--session-busy session) t
+            (agent-chat--session-cancelling session) t)
+      (select-window history)
+      (agent-chat-menu-test-with-menu
+        (should (oref (agent-chat-menu-test-suffix "c") inapt)))
+      (agent-chat--finish-turn session '(:type done :stop-reason "cancelled"))
+      (agent-chat-menu-test-with-menu
+        (should-not (oref (agent-chat-menu-test-suffix "c") inapt))
+        (should (oref (agent-chat-menu-test-suffix "s") inactive))
+        (transient--show)
+        (with-current-buffer transient--buffer-name
+          (should-not (string-search "Steer / send next" (buffer-string))))))))
 
 (ert-deftest agent-chat-menu-legacy-mode-stays-distinct-from-bypass ()
   (agent-chat-native-with-view

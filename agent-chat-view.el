@@ -45,6 +45,7 @@
 (declare-function agent-chat--redraw "agent-chat" ())
 (declare-function agent-chat--window-change "agent-chat" (window))
 (defvar agent-chat--history-start)
+(defvar persp--inhibit-buffer-association)
 
 (defvar agent-chat-view--changing nil
   "Non-nil while a view transaction suppresses layout hooks.")
@@ -365,6 +366,51 @@ one ordinary window.  Dead windows are already hidden and require no action."
           (agent-chat-view--collapse history)
           (set-window-buffer history replacement))))))
 
+(defun agent-chat-view--set-preview-buffer (window buffer)
+  "Replace WINDOW's dedicated history with BUFFER during a preview."
+  (let ((persp--inhibit-buffer-association t)
+        (dedicated (window-dedicated-p window)))
+    (set-window-dedicated-p window nil)
+    (unwind-protect
+        (set-window-buffer window buffer t)
+      (set-window-dedicated-p window dedicated))))
+
+(defun agent-chat-view-preview (history preview)
+  "Show PREVIEW in paired HISTORY and return a function to restore it."
+  (let ((buffer (window-buffer history))
+        (point (with-current-buffer (window-buffer history)
+                 (copy-marker (window-point history))))
+        (start (with-current-buffer (window-buffer history)
+                 (copy-marker (window-start history))))
+        (hscroll (window-hscroll history))
+        (vscroll (window-vscroll history t))
+        (previous (copy-tree (window-prev-buffers history)))
+        (next (copy-sequence (window-next-buffers history))))
+    (agent-chat-view--set-preview-buffer history preview)
+    (set-window-parameter history 'agent-chat-view-preview preview)
+    (set-window-hscroll history 0)
+    (set-window-vscroll history 0)
+    (lambda ()
+      (unwind-protect
+          (when (and (window-live-p history)
+                     (eq (window-parameter history 'agent-chat-view-preview) preview))
+            (set-window-parameter history 'agent-chat-view-preview nil)
+            (when (and (eq (window-buffer history) preview) (buffer-live-p buffer))
+              (agent-chat-view--set-preview-buffer history buffer)
+              (set-window-point history point)
+              (set-window-start history start t)
+              (set-window-hscroll history hscroll)
+              (set-window-vscroll history vscroll t)
+              (set-window-prev-buffers history previous)
+              (set-window-next-buffers history next)))
+        (set-marker point nil)
+        (set-marker start nil)))))
+
+(defun agent-chat-view--previewing-p (window)
+  "Return non-nil while WINDOW is showing its temporary transcript preview."
+  (and (window-live-p window)
+       (eq (window-buffer window) (window-parameter window 'agent-chat-view-preview))))
+
 (defun agent-chat-view-refresh (owner)
   "Refit and render live windows still displaying OWNER.
 Recheck window ownership after rendering because callbacks can remove or
@@ -376,7 +422,10 @@ repurpose windows.  Never carry a dead window into geometry operations."
                                           (window-body-width b)))))))
     (let (histories)
       (dolist (prompt (get-buffer-window-list owner nil t))
-        (when (and (window-live-p prompt) (eq (window-buffer prompt) owner))
+        (when (and (window-live-p prompt)
+                   (eq (window-buffer prompt) owner)
+                   (not (agent-chat-view--previewing-p
+                         (cadr (agent-chat-view--panes prompt)))))
           (push (agent-chat-view--ensure prompt) histories)))
       (setq histories
             (cl-remove-if-not
@@ -396,6 +445,7 @@ repurpose windows.  Never carry a dead window into geometry operations."
     (dolist (window (window-list frame 'no-minibuffer))
       (when (and (window-live-p window)
                  (not (agent-chat-owner (window-buffer window)))
+                 (not (agent-chat-view--previewing-p window))
                  (agent-chat-view--panes window))
         (agent-chat-view--collapse window)))
     (dolist (window (window-list frame 'no-minibuffer))

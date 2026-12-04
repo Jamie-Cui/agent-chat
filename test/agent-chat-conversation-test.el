@@ -14,6 +14,49 @@
            :capabilities `((loadSession . t)
                            (sessionCapabilities . ((fork . ,(make-hash-table)))))))))
 
+(ert-deftest agent-chat-conversation-switches-workspace-after-backend-confirms ()
+  (dolist (accepted '(nil t))
+    (agent-chat-native-with-view
+      (let* ((session (agent-chat-conversation-test-session owner))
+             (origin (agent-chat--session-cwd session))
+             (target (make-temp-file "agent-chat-workspace-" t))
+             (directory (file-name-as-directory target))
+             success failure)
+        (unwind-protect
+            (progn
+              (setf (agent-chat--session-client session) (acp-make-client :command "cat"))
+              (setq agent-chat--permission-bypass-session session
+                    agent-chat--queue (list (list :draft "Pending" :directory origin))
+                    agent-chat--queue-paused "Interrupted")
+              (agent-chat--append agent-chat--state 'user "Previous task")
+              (insert "Unsent draft")
+              (select-window history)
+              (cl-letf (((symbol-function 'codex-acp-workspace-change-supported-p) (lambda (_) t))
+                        ((symbol-function 'yes-or-no-p) (lambda (_) t))
+                        ((symbol-function 'codex-acp-change-workspace)
+                         (lambda (_client path done failed)
+                           (should (equal path directory))
+                           (setq success done failure failed))))
+                (agent-chat-change-workspace target)
+                (should (eq (agent-chat--session-phase session) 'changing-workspace))
+                (should (equal (agent-chat--session-cwd session) origin))
+                (should-error (agent-chat-change-workspace target) :type 'user-error)
+                (if accepted (funcall success) (funcall failure '((message . "Denied")))))
+              (should (eq (selected-window) history))
+              (should (eq (agent-chat--session-phase session) 'ready))
+              (should (equal (agent-chat--session-id session) "parent"))
+              (should (equal default-directory (if accepted directory origin)))
+              (with-current-buffer owner
+                (should (equal (buffer-string) "Unsent draft"))
+                (should (eq agent-chat--session session))
+                (should (equal default-directory (if accepted directory origin)))
+                (should (equal (plist-get (car agent-chat--queue) :directory) default-directory))
+                (should (equal (plist-get (car (agent-chat--state-history agent-chat--state)) :text)
+                               "Previous task"))
+                (should (equal agent-chat--queue-paused (if accepted "Workspace changed" "Interrupted")))
+                (should (eq agent-chat--permission-bypass-session (unless accepted session)))))
+          (delete-directory target))))))
+
 (ert-deftest agent-chat-conversation-direct-load-and-reuse ()
   (agent-chat-native-with-view
     (let* ((source (agent-chat-conversation-test-session owner))
@@ -159,9 +202,10 @@
           (with-current-buffer owner
             (setq agent-chat--queue '((:id first :draft "pending"))
                   agent-chat--queue-paused "Paused"))
-          (cl-letf (((symbol-function 'agent-chat--queue-schedule) #'ignore))
-            (agent-chat-queue-resume))
-          (should-not (buffer-local-value 'agent-chat--queue-paused owner))
+          (cl-letf (((symbol-function 'agent-chat--queue-send-next)
+                     (lambda (manual) (setq called (list (current-buffer) manual)))))
+            (agent-chat-queue-steer-next))
+          (should (equal called (list owner t)))
           (agent-chat-queue-clear)
           (should-not (buffer-local-value 'agent-chat--queue owner))
           (setf (agent-chat--session-permissions session) '((1 . request)))
@@ -238,13 +282,16 @@
 
 (ert-deftest agent-chat-conversation-common-keys-and-view-local-keys ()
   (agent-chat-native-with-view
-    (dolist (key '("C-c C-c" "C-c ?" "C-c C-p" "C-c C-n" "C-c C-f" "C-c RET" "C-c C-y" "C-c C-s"))
+    (dolist (key '("C-c C-c" "C-c ?" "C-c C-p" "C-c C-n" "C-c C-f" "C-c RET" "C-c C-y"
+                   "C-c C-j" "C-c C-s" "C-c C-w"))
       (should (eq (lookup-key agent-chat-mode-map (kbd key))
                   (lookup-key agent-chat-history-mode-map (kbd key)))))
     (should (eq (lookup-key agent-chat-mode-map (kbd "C-c C-f")) #'agent-chat-fork))
     (dolist (window (list prompt history))
       (with-selected-window window
-        (should (eq (key-binding (kbd "C-c C-f")) #'agent-chat-fork))))
+        (should (eq (key-binding (kbd "C-c C-f")) #'agent-chat-fork))
+        (should (eq (key-binding (kbd "C-c C-s")) #'agent-chat-queue-steer-next))
+        (should (eq (key-binding (kbd "C-c C-w")) #'agent-chat-change-workspace))))
     (should (eq (lookup-key agent-chat-history-mode-map (kbd "TAB")) #'agent-chat-history-toggle-fold))
     (should (eq (lookup-key agent-chat-mode-map (kbd "TAB")) #'completion-at-point))
     (with-current-buffer source

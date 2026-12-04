@@ -27,7 +27,7 @@
 
 
 ;;; Commentary:
-;; Show account quota near the draft, using the existing Codex connection.
+;; Show account quota near the draft through the conversation's backend.
 ;; Account snapshots are scoped to the authenticated client, never summed
 ;; across conversations.  Redisplay only reads cached data.  Unsupported
 ;; backends have no quota indicator; failed reads preserve the last snapshot.
@@ -41,6 +41,9 @@
 
 (declare-function codex-acp-read-rate-limits "codex-acp" (client success failure))
 (declare-function agent-chat--require-conversation "agent-chat" (&optional allow-outside))
+(declare-function agent-chat--model-label "agent-chat" (session))
+(declare-function agent-chat--session-client "agent-chat" (session))
+(defvar agent-chat--session)
 
 (defconst agent-chat-quota--max-age 300
   "Seconds after which a cached quota snapshot needs refreshing.")
@@ -92,10 +95,17 @@
                  (agent-chat-quota--windows (plist-get entry :limits))))))
 
 (defun agent-chat-quota--selected ()
-  "Return the current account bucket, falling back to the Codex bucket."
-  (or (cdr (assoc agent-chat-quota--current agent-chat-quota--buckets))
-      (cdr (assoc "codex" agent-chat-quota--buckets))
-      (cdar agent-chat-quota--buckets)))
+  "Return the account bucket for the current model or backend default."
+  (let* ((session (bound-and-true-p agent-chat--session))
+         (client (or agent-chat-quota--client
+                     (when session (agent-chat--session-client session))))
+         (group-for-model (map-elt client :account-quota-group-for-model)))
+    (if group-for-model
+        (let ((id (funcall group-for-model (agent-chat--model-label session))))
+          (cdr (assoc id agent-chat-quota--buckets)))
+      (or (cdr (assoc agent-chat-quota--current agent-chat-quota--buckets))
+          (cdr (assoc "codex" agent-chat-quota--buckets))
+          (cdar agent-chat-quota--buckets)))))
 
 (defun agent-chat-quota--tooltip ()
   "Describe all cached account buckets and their freshness in English."
@@ -172,7 +182,7 @@ A notification may only contain one bucket; preserve other cached buckets."
           (generation agent-chat-quota--generation)
           (token (make-symbol "quota-request")))
       (setq agent-chat-quota--pending token agent-chat-quota--attempted (float-time))
-      (codex-acp-read-rate-limits
+      (funcall (or (map-elt client :account-quota-reader) #'codex-acp-read-rate-limits)
        client
        (lambda (data)
          (when (buffer-live-p owner)
@@ -200,7 +210,8 @@ A notification may only contain one bucket; preserve other cached buckets."
   "Refresh stale visible quota outside redisplay, throttling failed reads."
   (when (and agent-chat-quota--client (not agent-chat-quota--pending)
              (> (- (float-time) agent-chat-quota--attempted) 60)
-             (agent-chat-quota--stale-p (agent-chat-quota--selected)))
+             (agent-chat-quota--stale-p (or (agent-chat-quota--selected)
+                                            (cdar agent-chat-quota--buckets))))
     (agent-chat-quota-refresh)))
 
 (defun agent-chat-quota--tick (buffer)
@@ -256,10 +267,15 @@ A notification may only contain one bucket; preserve other cached buckets."
   "Return cached remaining quota, using short text when COMPACT is non-nil."
   (when (or agent-chat-quota--client agent-chat-quota--buckets)
     (let* ((entry (agent-chat-quota--selected))
-           (windows (agent-chat-quota--windows (plist-get entry :limits)))
+           (limits (plist-get entry :limits))
+           (windows (agent-chat-quota--windows limits))
+           (name (when (map-elt agent-chat-quota--client :account-quota-reader)
+                   (map-elt limits 'limitName)))
            (stale (and entry (agent-chat-quota--stale-p entry)))
            (least (and windows (apply #'min (mapcar #'agent-chat-quota--remaining windows))))
            (label (concat
+                   (when (and (stringp name) (not (string-empty-p name)))
+                     (concat name " · "))
                    (unless compact "Remaining ")
                    (if windows
                        (mapconcat (lambda (window)
