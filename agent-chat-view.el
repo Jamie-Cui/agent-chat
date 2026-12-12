@@ -26,7 +26,7 @@
 ;; along with agent-chat.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Commentary:
-;; Own the native message/draft pair, dedication and atomic-window metadata.
+;; Own the native message/draft pair and its atomic-window metadata.
 ;; Callers choose display policy, then use `agent-chat-view-show',
 ;; `agent-chat-view-replace' or `agent-chat-view-hide'.  No operation kills a
 ;; session or changes its draft, connection or queue.  Show/replace restore
@@ -143,27 +143,58 @@ Keep the primary failure visible even if rollback itself fails."
                            :error)))
        (signal (car failure) (cdr failure))))))
 
-(defun agent-chat-view--collapse (window)
-  "Release WINDOW's pair, keeping WINDOW and both buffers' reading positions."
+(defun agent-chat-view--collapse (window &optional keep-both)
+  "Release WINDOW's pair, keeping WINDOW and both buffers' reading positions.
+With KEEP-BOTH, leave both windows in place after releasing the group."
   (when-let* ((panes (agent-chat-view--panes window)))
     (agent-chat-view--remember panes)
+    ;; The reading pane's private buffer is omitted from Emacs window
+    ;; history.  When this pane survives, carry over the logical view's
+    ;; draft and its previous buffers before deleting the draft window.
+    (let* ((prompt (car panes))
+           (draft (window-buffer prompt)))
+      (when (and (not keep-both) (not (eq window prompt))
+                 (eq draft (agent-chat-owner draft)))
+        (let ((place (with-current-buffer draft
+                       (list draft (copy-marker (window-start prompt))
+                             (copy-marker (window-point prompt)
+                                          window-point-insertion-type)))))
+          (set-window-prev-buffers
+           window (cl-remove-duplicates
+                   (cons place (append (window-prev-buffers prompt)
+                                       (window-prev-buffers window)))
+                   :key #'car :test #'eq :from-end t)))))
     (walk-window-subtree
      (lambda (child) (set-window-parameter child 'window-atom nil))
      (window-parent window) t)
     (dolist (pane panes)
-      (dolist (parameter '(agent-chat-history-window agent-chat-prompt-window delete-window))
+      (dolist (parameter '(agent-chat-history-window agent-chat-prompt-window
+                           agent-chat-view-buffer agent-chat-view-preview))
         (set-window-parameter pane parameter nil))
-      (set-window-dedicated-p pane nil))
-    (let ((ignore-window-parameters t))
-      (delete-window (car (remq window panes))))))
+      (when (eq (window-parameter pane 'delete-window) #'agent-chat-view-hide)
+        (set-window-parameter pane 'delete-window nil)))
+    (unless keep-both
+      (let* ((other (car (remq window panes)))
+             (frame (window-frame window))
+             (selected (eq (frame-selected-window frame) other))
+             (ignore-window-parameters t))
+        (delete-window other)
+        (when selected (set-frame-selected-window frame window 'norecord))))))
 
 (defun agent-chat-view--ensure (prompt)
   "Pair native PROMPT with this conversation's messages, returning the latter.
 The parent is an atomic window: deleting or maximizing either child acts on
-both.  Both children are strongly dedicated to their conversation buffers.
+both.  Emacs can reuse either child to display another buffer.
 The original window remains the prompt, retaining its buffer history."
   (let* ((history (cadr (agent-chat-view--panes prompt)))
          (buffer (agent-chat--message-buffer)))
+    ;; Workspace snapshots from a dedicated pair can lack package parameters.
+    (when (and history (eq (window-dedicated-p prompt) t)
+               (eq (window-dedicated-p history) t)
+               (not (window-parameter prompt 'agent-chat-view-buffer))
+               (not (window-parameter history 'agent-chat-view-buffer)))
+      (set-window-dedicated-p prompt nil)
+      (set-window-dedicated-p history nil))
     (unless (and (window-live-p history)
                  (eq (window-parent prompt) (window-parent history)))
       (let* ((ignore-window-parameters t)
@@ -172,6 +203,10 @@ The original window remains the prompt, retaining its buffer history."
              (size (agent-chat--prompt-window-size prompt (window-total-height prompt))))
         (setq history (split-window prompt size 'above))))
     (window-make-atom (window-parent prompt))
+    (unless (eq (window-parameter history 'agent-chat-view-buffer) buffer)
+      (display-buffer-record-window 'window history buffer))
+    (set-window-parameter prompt 'agent-chat-view-buffer (current-buffer))
+    (set-window-parameter history 'agent-chat-view-buffer buffer)
     (set-window-parameter prompt 'agent-chat-history-window history)
     (set-window-parameter history 'agent-chat-prompt-window prompt)
     (set-window-parameter prompt 'delete-window #'agent-chat-view-hide)
@@ -183,12 +218,15 @@ The original window remains the prompt, retaining its buffer history."
           (setq agent-chat--history-start (window-start history))))
       (set-window-dedicated-p history nil)
       (set-window-buffer history buffer)
+      ;; The split initially showed the draft.  It is not a previous
+      ;; destination for quit-window on this new reading pane.
+      (set-window-prev-buffers
+       history (assq-delete-all (current-buffer) (window-prev-buffers history)))
       (with-current-buffer buffer
         (set-window-point history (point))
         (set-window-start history agent-chat--history-start t)))
     ;; Reused or restored windows can retain another buffer's left gutter.
     (dolist (window (list prompt history))
-      (set-window-dedicated-p window t)
       (let ((margins (window-margins window)))
         (when (car margins)
           (set-window-margins window 0 (cdr margins)))))
@@ -326,6 +364,10 @@ its frame layout on failure and re-signals the error."
     (user-error "The conversation buffer is no longer live"))
   (dolist (frame (frame-list))
     (dolist (window (window-list frame 'no-minibuffer))
+      (when-let* (((window-live-p window))
+                  (original (window-parameter window 'agent-chat-view-buffer))
+                  ((or (eq original owner) (eq (agent-chat-owner original) owner))))
+        (agent-chat-view--release-replacements (agent-chat-view--panes window)))
       (when (and (window-live-p window)
                  (or (eq owner (window-buffer window))
                      (eq owner (agent-chat-owner (window-buffer window)))))
@@ -367,7 +409,7 @@ one ordinary window.  Dead windows are already hidden and require no action."
           (set-window-buffer history replacement))))))
 
 (defun agent-chat-view--set-preview-buffer (window buffer)
-  "Replace WINDOW's dedicated history with BUFFER during a preview."
+  "Display BUFFER in the history WINDOW during a preview."
   (let ((persp--inhibit-buffer-association t)
         (dedicated (window-dedicated-p window)))
     (set-window-dedicated-p window nil)
@@ -411,6 +453,29 @@ one ordinary window.  Dead windows are already hidden and require no action."
   (and (window-live-p window)
        (eq (window-buffer window) (window-parameter window 'agent-chat-view-preview))))
 
+(defun agent-chat-view--release-replacements (panes)
+  "Release PANES when Emacs has displayed new buffers in the pair.
+Keep every repurposed window, including its new buffer and display settings."
+  (let ((changed
+         (cl-remove-if-not
+          (lambda (pane)
+            (and (not (agent-chat-view--previewing-p pane))
+                 (if-let* ((expected (window-parameter pane 'agent-chat-view-buffer)))
+                     (not (eq (window-buffer pane) expected))
+                   ;; Views restored without parameters can recover their
+                   ;; pairing from the live buffers and window tree.
+                   (not (agent-chat-owner (window-buffer pane))))))
+          panes)))
+    (when changed (agent-chat-view--collapse (car changed) (cdr changed)))))
+
+(defun agent-chat-view-select-prompt (owner)
+  "Select OWNER's draft, honoring buffer switches pending redisplay."
+  (let ((window (get-buffer-window owner)))
+    (agent-chat-view--release-replacements (agent-chat-view--panes window))
+    (if (window-live-p window)
+        (select-window window)
+      (pop-to-buffer owner))))
+
 (defun agent-chat-view-refresh (owner)
   "Refit and render live windows still displaying OWNER.
 Recheck window ownership after rendering because callbacks can remove or
@@ -422,6 +487,9 @@ repurpose windows.  Never carry a dead window into geometry operations."
                                           (window-body-width b)))))))
     (let (histories)
       (dolist (prompt (get-buffer-window-list owner nil t))
+        ;; Output can arrive after a buffer switch but before redisplay runs
+        ;; the frame's window change hook.  Honor the switch first.
+        (agent-chat-view--release-replacements (agent-chat-view--panes prompt))
         (when (and (window-live-p prompt)
                    (eq (window-buffer prompt) owner)
                    (not (agent-chat-view--previewing-p
@@ -440,18 +508,25 @@ repurpose windows.  Never carry a dead window into geometry operations."
 (defun agent-chat-view-maintain-frame (frame)
   "Repair native views after buffer replacement or workspace restore in FRAME."
   (unless agent-chat-view--changing
-    ;; Release forced replacements first, independent of the selected pane's
+    ;; Release replacements first, independent of the selected pane's
     ;; position in `window-list'.  Otherwise a redraw could overwrite them.
     (dolist (window (window-list frame 'no-minibuffer))
-      (when (and (window-live-p window)
-                 (not (agent-chat-owner (window-buffer window)))
-                 (not (agent-chat-view--previewing-p window))
-                 (agent-chat-view--panes window))
-        (agent-chat-view--collapse window)))
+      (agent-chat-view--release-replacements (agent-chat-view--panes window)))
     (dolist (window (window-list frame 'no-minibuffer))
-      (when (and (window-live-p window)
-                 (eq (window-buffer window) (agent-chat-owner (window-buffer window))))
-        (agent-chat--window-change window)))))
+      (when-let* (((window-live-p window))
+                  (buffer (window-buffer window))
+                  (owner (agent-chat-owner buffer)))
+        (cond
+         ((eq buffer owner) (agent-chat--window-change window))
+         ;; Native quit/restore can bring back the previously visible reading
+         ;; buffer after its draft window was collapsed.
+         ((and (eq buffer (buffer-local-value 'agent-chat--history-buffer owner))
+               (not (agent-chat-view--panes window)))
+          (let ((reading (eq window (frame-selected-window frame))))
+            (agent-chat-view-show owner window t)
+            (when reading
+              (set-frame-selected-window
+               frame (window-parameter window 'agent-chat-history-window) 'norecord)))))))))
 
 (provide 'agent-chat-view)
 ;;; agent-chat-view.el ends here

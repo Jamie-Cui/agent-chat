@@ -44,8 +44,8 @@
             (should (eq selected (selected-window)))
             (should (eq (window-buffer prompt) second))
             (should (eq (agent-chat-owner (window-buffer history)) second))
-            (should (eq (window-dedicated-p prompt) t))
-            (should (eq (window-dedicated-p history) t))
+            (should-not (window-dedicated-p prompt))
+            (should-not (window-dedicated-p history))
             (agent-chat-view-show owner selected)
             (with-current-buffer owner
               (should (equal (buffer-string) "Original draft"))
@@ -118,20 +118,42 @@
       (should-error (agent-chat-view-show owner editing) :type 'user-error)
       (should (eq (window-dedicated-p editing) t)))))
 
-(ert-deftest agent-chat-view-forced-replacement-releases-either-pane ()
+(ert-deftest agent-chat-view-background-display-reuses-either-pane ()
   (dolist (side '(prompt history))
     (agent-chat-native-with-view
-      (let ((target (if (eq side 'prompt) prompt history)))
-        (set-window-dedicated-p target nil)
-        (set-window-buffer target source)
-        (agent-chat-view-maintain-frame (selected-frame))
-        (should (window-live-p target))
-        (should (eq (window-buffer target) source))
-        (should-not (window-atom-root target))
-        (should-not (window-dedicated-p target))
-        (should-not (get-buffer-window owner))
-        (should-not (get-buffer-window messages))
-        (should (buffer-live-p owner))))))
+      (with-temp-buffer
+        (let ((target (if (eq side 'prompt) prompt history))
+              (editing (get-buffer-window source))
+              (output (current-buffer)))
+          (select-window editing)
+          (should (eq target (display-buffer output
+                                             `(display-buffer-in-previous-window
+                                               (previous-window . ,target)))))
+          (agent-chat-view-maintain-frame (selected-frame))
+          (should (eq editing (selected-window)))
+          (should (eq (window-buffer editing) source))
+          (should (eq (window-buffer target) output))
+          (should-not (window-atom-root target))
+          (should-not (window-dedicated-p target))
+          (should-not (get-buffer-window owner))
+          (should-not (get-buffer-window messages))
+          (should (buffer-live-p owner)))))))
+
+(ert-deftest agent-chat-view-native-switch-to-another-chat-from-either-pane ()
+  (dolist (side '(prompt history))
+    (agent-chat-native-with-view
+      (agent-chat-view-test--with-second
+        (let ((target (if (eq side 'prompt) prompt history)))
+          (select-window target)
+          (switch-to-buffer second)
+          (with-current-buffer owner (agent-chat--redraw))
+          (agent-chat-view-maintain-frame (selected-frame))
+          (should (eq (selected-window) target))
+          (should (eq (window-buffer target) second))
+          (should (eq (window-buffer (window-prev-sibling target))
+                      (buffer-local-value 'agent-chat--history-buffer second)))
+          (should (= (length (window-list)) 3))
+          (should-not (get-buffer-window owner)))))))
 
 (ert-deftest agent-chat-view-can-replace-restored-pair-before-redisplay ()
   (dolist (side '(prompt history))
@@ -147,6 +169,29 @@
         (should-not (get-buffer-window owner))
         (should-not (get-buffer-window messages))
         (should-not (window-dedicated-p target))))))
+
+(ert-deftest agent-chat-view-restoring-message-buffer-reopens-reader ()
+  (agent-chat-native-with-view
+    (select-window history)
+    (switch-to-buffer source)
+    (agent-chat-view-maintain-frame (selected-frame))
+    (switch-to-buffer messages)
+    (agent-chat-view-maintain-frame (selected-frame))
+    (should (eq (window-buffer (selected-window)) messages))
+    (should (equal (agent-chat-view--panes (selected-window))
+                   (list (get-buffer-window owner) (selected-window))))
+    (should (= 3 (length (window-list))))))
+
+(ert-deftest agent-chat-view-close-before-redisplay-keeps-replacement ()
+  (dolist (side '(prompt history))
+    (agent-chat-native-with-view
+      (let ((target (if (eq side 'prompt) prompt history)))
+        (select-window target)
+        (switch-to-buffer source)
+        (kill-buffer owner)
+        (should (eq (selected-window) target))
+        (should (eq (window-buffer target) source))
+        (should-not (window-atom-root target))))))
 
 (ert-deftest agent-chat-view-rollback-reports-secondary-failure ()
   (agent-chat-native-with-view
@@ -204,6 +249,23 @@
         (should (compare-window-configurations before (current-window-configuration))))
       (set-window-prev-buffers prompt (list (list owner 1 1) (list messages 1 1)))
       (should-not (agent-chat-view-previous-buffer history)))))
+
+(ert-deftest agent-chat-view-reused-reader-keeps-the-drafts-alternate-history ()
+  (agent-chat-native-with-view
+    (agent-chat-view-test--with-second
+      (insert "Draft position")
+      (set-window-point prompt 5)
+      (select-window history)
+      (switch-to-buffer second)
+      (agent-chat-view-maintain-frame (selected-frame))
+      (let ((previous (evil-alternate-buffer)))
+        (should (eq owner (car previous)))
+        (should (= 5 (nth 2 previous))))
+      (dolist (pane (agent-chat-view--panes history))
+        (should (eq owner (agent-chat-view-previous-buffer pane))))
+      (evil-switch-to-windows-last-buffer)
+      (should (eq (window-buffer history) owner))
+      (should (= 5 (window-point history))))))
 
 (provide 'agent-chat-view-test)
 ;;; agent-chat-view-test.el ends here

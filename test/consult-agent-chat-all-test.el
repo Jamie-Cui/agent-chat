@@ -33,7 +33,7 @@
           invoked)
       (cl-letf (((symbol-function 'buffer-list)
                  (lambda (&optional _) (list second history ordinary first queue)))
-                ((symbol-function 'consult-agent-chat-buffer--project-root)
+                ((symbol-function 'project-current)
                  (lambda (&rest _) (ert-fail "The global picker must not discover projects")))
                 ((symbol-function 'consult--multi)
                  (lambda (sources &rest options)
@@ -52,8 +52,10 @@
                    (should (plist-get options :require-match))
                    (should-not (plist-get options :sort))
                    (should (eq (plist-get options :history) 'consult--buffer-history)))))
-        (consult-agent-chat-buffer-all))
-      (should invoked)
+        (dolist (command '(consult-agent-chat-buffer consult-agent-chat-buffer-all))
+          (setq invoked nil)
+          (funcall command)
+          (should invoked)))
       (should (equal marginalia-annotators '((buffer custom)))))))
 
 (ert-deftest consult-agent-chat-all-empty-list-is-a-user-error ()
@@ -62,7 +64,8 @@
                (lambda (&optional _) (list ordinary history queue)))
               ((symbol-function 'consult--multi)
                (lambda (&rest _) (ert-fail "An empty picker must not open"))))
-      (should-error (consult-agent-chat-buffer-all) :type 'user-error))))
+      (dolist (command '(consult-agent-chat-buffer consult-agent-chat-buffer-all))
+        (should-error (funcall command) :type 'user-error)))))
 
 (ert-deftest consult-agent-chat-all-keeps-buffer-identity-after-rename ()
   (consult-agent-chat-all-test--buffers

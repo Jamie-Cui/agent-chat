@@ -93,7 +93,7 @@
                   (should-not (string-search "First message" (buffer-string))))
                 (should (eq (window-buffer prompt) first))
                 (should (= (window-point prompt) 4))
-                (should (window-dedicated-p history))
+                (should-not (window-dedicated-p history))
                 (should (eq (window-atom-root history) (window-parent prompt)))
                 (should (= (length (window-list)) 2)))
             (funcall state 'preview nil)
@@ -173,8 +173,8 @@
         (should-not (get-buffer-window first))))))
 
 (defun consult-agent-chat-preview-test--pick (finish &optional already-visible)
-  "Exercise the real picker, ending with FINISH: cancel, session or action.
-Candidate discovery and new-session creation are stubbed.  Consult,
+  "Exercise the real picker, ending with FINISH set to cancel or session.
+Candidate discovery is stubbed.  Consult,
 Vertico, the command loop, minibuffer and native views remain real.
 Keep global minor modes enabled with their hooks in a live Emacs session."
   (consult-agent-chat-preview-test--with-buffers
@@ -203,7 +203,7 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
            (minibuffer-setup-hook
             (cons (lambda () (setq minibuffer-scroll-window origin))
                   minibuffer-setup-hook))
-           snapshots cancelled created driver-failure)
+           snapshots cancelled driver-failure)
       ;; Bind keys only in the test's copy, independent of personal Evil maps.
       (define-key vertico-map (kbd "C-n") #'vertico-next)
       (define-key vertico-map (kbd "C-p") #'vertico-previous)
@@ -249,8 +249,7 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
                             (progn
                               (insert "e")
                               (checkpoint)
-                              (dolist (key '("C-n" "C-n" "C-p" "C-n")) (move key))
-                              (when (eq finish 'session) (move "C-p")))
+                              (dolist (key '("C-n" "C-p" "C-n")) (move key)))
                           ((error quit) (setq driver-failure failure)))
                         (when driver-failure
                           (set-window-buffer mini input)
@@ -260,13 +259,7 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
                           (vertico-exit))))))
       (unwind-protect
           (cl-letf (((symbol-function 'consult-agent-chat-buffer--live-buffers)
-                     (lambda () (list first second)))
-                    ((symbol-function 'consult-agent-chat-buffer--project-root)
-                     (lambda (&rest _) "/tmp/"))
-                    ((symbol-function 'agent-chat)
-                     (lambda (&rest _)
-                       (push (list (current-buffer) (selected-window) (minibuffer-depth))
-                             created))))
+                     (lambda () (list first second))))
             (unless was-vertico (vertico-mode 1))
             (ert-simulate-keys (listify-key-sequence (kbd "<f8>"))
               (condition-case nil
@@ -276,7 +269,7 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
       (setq snapshots (nreverse snapshots))
       (should-not driver-failure)
       (should (equal (mapcar (lambda (entry) (plist-get entry :index)) snapshots)
-                     (if (eq finish 'session) '(0 1 2 1 2 1) '(0 1 2 1 2))))
+                     '(0 1 0 1)))
       (dolist (entry snapshots)
         (should (equal (plist-get entry :input) "e"))
         (should (= (plist-get entry :point) 1))
@@ -293,7 +286,6 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
       (pcase finish
         ('session
          (should-not cancelled)
-         (should-not created)
          (should (eq (current-buffer) second))
          (should (eq (selected-window) origin))
          (should (eq (window-buffer origin) second))
@@ -302,9 +294,8 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
            (should (eq (window-buffer existing) second))
            (should (eq (agent-chat-owner (window-buffer (window-prev-sibling existing)))
                        second))))
-        ((or 'cancel 'action)
-         (should (eq cancelled (eq finish 'cancel)))
-         (should (equal created (and (eq finish 'action) (list (list source origin 0)))))
+        ('cancel
+         (should cancelled)
          (should (eq (selected-window) origin))
          (should (eq (window-buffer origin) source))
          (should (= (window-point origin) source-point))
@@ -320,9 +311,6 @@ Keep global minor modes enabled with their hooks in a live Emacs session."
 
 (ert-deftest consult-agent-chat-preview-minibuffer-confirms-in-left-when-chat-visible-on-right ()
   (consult-agent-chat-preview-test--pick 'session t))
-
-(ert-deftest consult-agent-chat-preview-minibuffer-confirms-action ()
-  (consult-agent-chat-preview-test--pick 'action))
 
 (ert-deftest consult-agent-chat-preview-does-not-import-candidates ()
   (skip-unless noninteractive)

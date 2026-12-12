@@ -79,8 +79,6 @@
           (original-state (plist-get consult-agent-chat-source :state)))
       (setq agent-chat--state (agent-chat--state-create :status 'running))
       (cl-letf (((symbol-function 'consult-agent-chat-buffer--live-buffers) (lambda () (list buffer)))
-                ((symbol-function 'consult-agent-chat-buffer--project-root)
-                 (lambda (&rest _) "/tmp/"))
                 ((symbol-function 'consult--multi)
                  (lambda (sources &rest _options)
                    (let* ((source (car sources))

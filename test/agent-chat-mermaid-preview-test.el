@@ -107,10 +107,8 @@
                                     (number-sequence 0 99) "\n")
                          "\n```"))
          (rendered (agent-chat--reading-text
-                    (split-string
-                     (agent-chat--mermaid-image-text
-                      source agent-chat-mermaid-preview-test--svg (selected-window))
-                     "\n")))
+                    (agent-chat--mermaid-image-text
+                     source agent-chat-mermaid-preview-test--svg (selected-window))))
          (tooltip-help-message nil)
          (tooltip-previous-message nil)
          (tooltip-resize-echo-area t)

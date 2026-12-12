@@ -3,7 +3,7 @@
 (require 'ert)
 (require 'agent-chat)
 (require 'codex-acp)
-(require 'codex-acp-worker)
+(require 'acp-tramp)
 
 (defmacro agent-chat-directory-test--workspace (&rest body)
   "Run BODY with isolated project, notes and unrelated directory fixtures."
@@ -42,9 +42,11 @@
                   (lambda (target id function arguments callback timeout mutating &optional lane)
                     (if (not (eq target state))
                         (funcall original-submit target id function arguments callback timeout mutating lane)
-                      (let ((result (condition-case err
-                                        (list :status 'ok :value (apply function arguments))
-                                      (error (list :status 'error :error err)))))
+                      (should (eq function 'acp-tramp-worker-execute))
+                      (let* ((default-directory (codex-acp--state-directory target))
+                             (result (condition-case err
+                                         (list :status 'ok :value (apply function arguments))
+                                       (error (list :status 'error :error err)))))
                         (funcall callback result))))))
          (unwind-protect (progn ,@body)
            (codex-acp--close state "Test cleanup"))))))
@@ -123,7 +125,7 @@
                                      "allow-directory-turn"))
                       ;; Switching away closes the menu but leaves the request pending.
                       (with-temp-buffer
-                        (switch-to-buffer (current-buffer))
+                        (set-window-buffer (selected-window) (current-buffer))
                         (agent-chat--approval-check-window)
                         (should-not (transient-active-prefix)))
                       (switch-to-buffer owner)

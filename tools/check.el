@@ -54,5 +54,7 @@
   (dolist (file (directory-files (expand-file-name "test" package-check-root) t "-test[.]el$"))
     (unless (featurep (intern (file-name-base file)))
       (load file nil t t)))
-  (ert-run-tests-batch-and-exit))
+  ;; The archive suite opts in with separate temporary workspaces.
+  (cl-progv '(agent-chat-record-history) '(nil)
+    (ert-run-tests-batch-and-exit)))
 ;;; check.el ends here

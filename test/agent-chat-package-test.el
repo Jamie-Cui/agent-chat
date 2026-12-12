@@ -32,7 +32,7 @@
                      (expand-file-name (concat (file-name-nondirectory file) "c")
                                        ,output))))
               (dolist (library '("agent-chat-view" "agent-chat" "agent-chat-mode-line"
-                                 "agent-chat-quota"
+                                 "agent-chat-prompt-suggestions" "agent-chat-quota"
                                  "consult-agent-chat" "editor-context"))
                 (unless (byte-compile-file (expand-file-name (concat library ".el")
                                                              ,agent-chat-package-test--root))

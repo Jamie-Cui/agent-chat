@@ -59,11 +59,10 @@ DSH's ACP interface publishes committed message updates rather than raw token
 deltas and does not expose its Web-only presentation cards or commands.
 
 Use ~? l~ or ~/load SESSION-ID~ to continue a saved DSH session after its
-previous client releases it. DSH advertises ~session/resume~, not
-~session/load~: the model retains context, but earlier messages are not
-replayed into the new view. Fork and other unadvertised operations remain
-unavailable. A normal reconnect still starts a new session; use the history
-picker to continue a saved one.
+previous client releases it. With ~session/resume~, the model retains context
+and the new view shows messages from the resumed conversation as they arrive.
+Use ~? F~ to hand off local history to a new DSH conversation. A normal
+reconnect starts a new session. Use the history picker to continue a saved one.
 
 *** Source-only dependencies
 
@@ -83,10 +82,8 @@ Agent Chat. These are setup commands; keep them out of the normal init file.
 
 ** Optional integrations
 
-- ~consult-agent-chat~ requires Consult and shares Emacs's built-in project
-  discovery with ~agent-chat~.
-- ~agent-chat-mode-line~ requires Perspective; enable
-  ~agent-chat-mode-line-mode~ explicitly.
+- ~consult-agent-chat~ requires Consult.
+- Enable ~agent-chat-mode-line-mode~ to show Agent Chat activity in the mode line.
 - Evil, Embark, Org asynchronous formula preview and Mermaid rendering are
   optional. The core conversation UI works without them.
 - ~editor-context~ captures source selections for drafts and clipboard callers.
@@ -96,18 +93,20 @@ Agent Chat. These are setup commands; keep them out of the normal init file.
 A conversation opens as two native windows: read-only messages above an
 editable draft. They form an atomic window group. Use normal Emacs window
 commands to navigate, hide or maximize the pair; hiding retains the session
-and draft. Emacs chooses window placement. Creating a conversation leaves the
-previous session running in the background. Killing either conversation buffer
+and draft. Emacs can reuse either pane for another buffer. The replacement
+occupies the pair's space. Showing the conversation again restores both panes.
+Creating a conversation leaves the previous session running in the background.
+Killing either conversation buffer
 closes the session and replaces each visible pair with one ordinary window.
 It shows the last non-conversation buffer in the draft window's history,
 falling back to ~*scratch*~. Cancelling a close keeps the pair and its draft.
 
 Integrations use ~agent-chat-owner~ to identify a conversation from either pane,
 including hidden buffers. Display-rule matching does not define ownership.
-The ~agent-chat-view~ module owns pairing, atomic groups and dedication:
-~agent-chat-view-show~ displays or switches a session in a chosen window;
-~agent-chat-view-replace~ releases the pair to show an ordinary buffer in the
-chosen pane; ~agent-chat-view-hide~ hides the pair.
+The ~agent-chat-view~ module owns pairing and atomic groups.
+~agent-chat-view-show~ displays or switches a session in a chosen window.
+~agent-chat-view-replace~ immediately releases the pair to show an ordinary
+buffer in the chosen pane. ~agent-chat-view-hide~ hides the pair.
 ~agent-chat-view-window~ maps either pane to its draft window for view ordering.
 ~agent-chat-view-swap~ exchanges complete views, including cursor and reading
 positions. Show, replace and swap restore the complete prior layout on failure.
@@ -119,26 +118,24 @@ Use Emacs display actions directly to configure window placement for commands
 that call ~pop-to-buffer~. The view module attaches the message and draft pair
 in the window Emacs chooses.
 
-Consult (~M-x consult-agent-chat-buffer~) lists all live conversations. It
-shows the current project's sessions first. Outside a project, it shows general
-sessions on the current host first. Actions comes next, followed by other
-projects and the remaining conversations with no project. Each group lists
-sessions in most recently used order. ~M-x consult-agent-chat-buffer-all~ lists the same live
-conversations in a single group. Both commands show one entry per conversation.
+~M-x consult-agent-chat-buffer~ (also available as ~consult-agent-chat-buffer-all~)
+lists live conversations in most recently used order. Each row shows the buffer
+name, workspace, session title and status. Workspace shows the working directory's
+short name, adding parent directories when different workspaces share a name.
 From either pane of an Agent Chat view, they preview read-only messages in the
 history pane. From an ordinary window, they preview in that window. Cancelling
 restores the original buffer and its reading position.
 Confirming a selection uses Consult's buffer switch. By default it opens the
 conversation in the window where the picker started, including when the same
 conversation is already visible elsewhere.
-Their columns show the buffer name, session title and status.  Missing titles
-show as Untitled; long titles are abbreviated.  Status shares the header's
-running, approval, connection and queue information.
+Missing titles appear as Untitled. Long titles are abbreviated. Status shares
+the header's running, approval, connection and queue information.
 
-~agent-chat-mode-line-mode~ shows the current perspective's conversation count
-and activity, for example ~(work: A3 ⠋2 ?)~.  ~A3~ counts three conversations,
-the spinner marks two running sessions, and ~?~ marks one waiting for input.
-~!~ marks failed or disconnected sessions; an empty perspective shows ~A0~.
+~agent-chat-mode-line-mode~ shows the count and activity of all open Agent Chat
+conversations, for example ~(A3 ⠋2 ?)~.  ~A3~ counts three conversations.
+The spinner marks two running sessions, and ~?~ marks one waiting for input.
+~!~ marks failed or disconnected sessions.  With no open conversations, the
+indicator shows ~A0~.
 Hover over the indicator for session titles and full statuses.
 
 The draft header also shows the session title on the right; hover over a
@@ -148,6 +145,13 @@ the backend, keeping the draft and reading position.  The prompt starts with
 the current title; blank titles are rejected.  External agents must advertise
 title-setting support or a ~/rename~ command; the latter requires an idle turn.
 
+Set ~agent-chat-prompt-suggestions~ to ~t~ to enable follow-up suggestions
+with the Emacs Codex backend. This requires a ~codex-acp.el~ and Codex CLI
+that support ~thread/sample~. After a normal turn, Agent Chat can make one
+extra model request if the draft and queue are empty. A suggestion appears in
+the draft header. Use ~C-c ? y~ or ~M-x agent-chat-insert-prompt-suggestion~
+to insert it as an editable draft, then ~C-c C-j~ to send it.
+
 ~gg/G~ and ~C-u/C-d~ use the normal Emacs/Evil movement bindings in the focused
 window.  In the message pane, ~C-n~ jumps to the next message or process-group
 block; ~C-p~ moves to the current block's start, then to the previous block.
@@ -156,6 +160,8 @@ Numeric prefix arguments repeat the jump.  The draft keeps its editing keys.
 ~TAB~ on a process or tool heading expands or collapses it in place.
 Inside expanded tool or reasoning text, ~TAB~ collapses that detail and returns
 to its heading.
+In the message pane, ~C-c '~ opens the message at point in a read-only source
+buffer. Copy from there to preserve Markdown delimiters, spaces, and newlines.
 The draft grows with its contents up to the smaller of
 ~agent-chat-prompt-height~ (six text rows by default) and roughly one third of
 the panel; longer drafts scroll normally.  The two windows retain their own
@@ -163,8 +169,8 @@ cursor and scroll positions.  Incoming messages follow the end only when
 the reader was already at the bottom.  An active selection defers message
 refresh until selection ends, so copying remains stable.
 
-In Evil, normal-state ~RET~ sends or queues the draft when point is on
-ordinary text.  Insert-state ~RET~ adds a newline there.  Use
+In Evil, normal-state ~RET~ sends or queues the draft, including when point is
+on an image link.  Insert-state ~RET~ adds a newline.  Use
 ~C-c C-j~ or ~M-x agent-chat-submit~ to submit from any editing setup.  In the message
 pane, ~RET~ activates the link or control at point.  ~?~ opens
 conversation actions, and ~C-c C-c~ interrupts from either pane.  ~C-g~
@@ -179,14 +185,30 @@ After interruption finishes, use ~? c~, ~/continue~ or ~M-x agent-chat-continue~
 to ask the agent to continue the task in a new turn in the same session. This
 works with an empty queue.
 
-~C-c C-s~ or ~? s~ acts on the first queued prompt. During a steerable Codex
-turn, it adds the prompt to that turn. When the session is idle, it starts a
-new turn with that prompt. An interrupted or failed queue can be sent one
-prompt at a time this way. A flowing queue still sends automatically in order.
+~C-c C-s~ or ~? s~ acts on the first queued prompt. It can steer an active
+turn with the Emacs Codex backend or Antigravity CLI (~agy acp~, 1.5.0 or
+newer). When the session is idle, it starts a new turn with that prompt.
+An interrupted or failed queue can be sent one prompt at a time this way.
+A flowing queue still sends automatically in order.
 
 In the draft, Emacs yank, Evil ~p~ / ~P~, and ~C-c C-y~ attach supported
-clipboard images.  Click a thumbnail or press ~RET~ on it to open a zoomable
-preview.  ~C-c C-v~ also previews the attachment at point.
+clipboard images as links.  Click a link or use ~C-c C-v~ or ~embark-dwim~ at
+point to open a separate, zoomable preview.  If ~embark-dwim~ is bound to
+~SPC a RET~, that binding works on these links.  Sent attachments appear as
+thumbnails in graphical Emacs.
+
+In assistant replies, a Markdown image such as ~![Preview](outputs/plot.png)~
+becomes a thumbnail after the turn ends when it occupies its own line and the
+file is inside the current local workspace.  Images in paragraphs and tables,
+outside the workspace, or on TRAMP hosts appear as clickable labels.  Click
+or press ~RET~ to read the current file in a zoomable preview.  Supported
+formats depend on Emacs and include PNG, JPEG, GIF and WebP.  Copying from a
+thumbnail or label restores the Markdown.  Use ~M-x revert-buffer~ to refresh
+thumbnails after replacing or creating files.
+Large PNG thumbnails are generated in the background and cached in memory.
+The label opens the original while the thumbnail is being prepared or when a
+local PNG resizer is unavailable.  Graphical Emacs uses ~sips~ on macOS or
+ImageMagick where available.
 
 The ~?~ menu groups actions into Conversation, Sessions, Input queue,
 Settings / connection, and Permissions.  ~m~ chooses a model and then offers
@@ -234,15 +256,36 @@ continues on its own connection.  The fork uses the backend's saved snapshot;
 unfinished streamed output may be absent, and later output stays in the original.
 Completion opens the new conversation only if the initiating window is still
 selected.
+
+~M-x agent-chat-fork-to-agent~ or ~? F~ hands a local conversation to another
+agent in a new buffer. The source must be ready and idle, with an empty queue
+and no pending approvals. Its draft stays in the source buffer. Check the
+recorded coverage in the agent picker. The new buffer shows the archived
+messages above its own conversation. The first message you send to the new
+agent carries a reference to the frozen history, including recorded tool
+results and attachments. If startup or the archive check fails, the source
+buffer stays open and Emacs reports the reason.
+
+~agent-chat-record-history~ defaults to recording local sessions. Toggle an
+individual session with ~M-x agent-chat-toggle-history-recording~ or ~? H~
+between turns. The setting and handoff references survive ~/load~. Archives
+live in the workspace's private ~.agent-chat-history/~ directory, which Git
+ignores. Keep referenced files available for saved sessions and clean up the
+directory manually when you no longer need those histories. The built-in Codex,
+Magent, and Antigravity CLI configurations and the DSH configuration above
+support handoff. Other local agents can opt in with ~:handoff t~ when their
+workspace tools can read local archive files. Set ~:handoff nil~ to disable it
+for a target.
 If a saved session already has an active writer, ~C-c C-f~ forks its history
 while the original stays open.  To continue the same session, release it in
 the other client and press ~? r~ (Retry same session).  This retries the saved
 ID, including when loading a newly created fork fails.  Other reconnects
 start a new session.
 
-Pending prompts appear above the draft in the input window, with clickable
-Withdraw, Edit, and Steer controls; ~? Q~ opens queue management.  This preview
-is display-only and never becomes part of the editable or submitted draft.
+Pending prompts appear one per line above the draft. A leading absolute file
+reference shows its filename and line range. Hover over the summary for the
+full text. Steer, Edit and Withdraw appear after the message as space permits.
+Click ~Queue N~ in the draft header or press ~? Q~ to manage the full queue.
 
 When an Emacs Codex file tool or command working directory needs access
 outside the project, its operation pauses for the normal approval transient.
