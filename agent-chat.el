@@ -7,7 +7,7 @@
 ;; Version: 0.1.0
 ;; URL: https://github.com/Jamie-Cui/agent-chat
 ;; Keywords: tools, processes
-;; Package-Requires: ((emacs "30.1") (acp "0.17.1") (ebox "3.0.0") (transient "0.11.0") (codex-acp "0.1.0"))
+;; Package-Requires: ((emacs "30.1") (acp "0.17.1") (ebox "3.0.0") (transient "0.11.0") (acp-collection "0.1.0"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is part of agent-chat.
@@ -3924,8 +3924,8 @@ retain their parsed markup, native code faces and table layout."
   "Shorten a leading absolute file reference in SUMMARY for the draft preview."
   (if (string-match
        (rx string-start
-           (or (seq "@\"" (group (? "~") "/" (* (not (any "\"\n"))) "/") (not (any "\"\n")))
-               (seq "@" (group (? "~") "/" (* (not (any "\" \t\n"))) "/") (not (any "\" \t\n")))))
+           (or (seq "@\"" (group (? "~") "/" (* (not (in "\"\n"))) "/") (not (in "\"\n")))
+               (seq "@" (group (? "~") "/" (* (not (in "\" \t\n"))) "/") (not (in "\" \t\n")))))
        summary)
       (replace-match "" t t summary (if (match-beginning 1) 1 2))
     summary))
@@ -6081,11 +6081,11 @@ Dollar skill mentions start after whitespace or an opening delimiter."
 
 (defconst agent-chat--reference-line-regexp
   (rx-let ((reference
-            (seq "@" (or (seq "\"" (+ (or (seq "\\" (not (any "\n")))
-                                         (not (any "\"\\\n"))))
+            (seq "@" (or (seq "\"" (+ (or (seq "\\" (not (in "\n")))
+                                         (not (in "\"\\\n"))))
                               "\"")
-                         (+ (not (any " \t\n\"")))))))
-    (rx reference (* (+ (any " \t")) reference) (* (any " \t"))
+                         (+ (not (in " \t\n\"")))))))
+    (rx reference (* (+ (in " \t")) reference) (* (in " \t"))
         (or "\n" string-end)))
   "Match a line containing only bare or quoted file references.")
 
@@ -6103,8 +6103,8 @@ nil and END is the end of DRAFT."
         (setq references t
               start (string-match "[^ \t\n]" draft (match-end 0))))
       (when (and start (eq (aref draft start) ?/)
-                 (string-match (rx "/" (group (+ (not (any " \t\n/"))))
-                                   (or (any " \t\n") string-end))
+                 (string-match (rx "/" (group (+ (not (in " \t\n/"))))
+                                   (or (in " \t\n") string-end))
                                draft start)
                  (= (match-beginning 0) start))
         (let* ((name (match-string 1 draft))

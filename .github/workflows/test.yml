@@ -43,3 +43,14 @@ jobs:
 
       - name: Run ERT tests
         run: make test
+
+      - name: Measure ERT coverage
+        run: make coverage
+
+      - name: Upload coverage summary
+        uses: actions/upload-artifact@v7
+        with:
+          name: testcover-summary
+          path: .build/coverage/testcover-summary.tsv
+          include-hidden-files: true
+          if-no-files-found: error

@@ -44,17 +44,23 @@
         (insert-file-contents file)
         (setq buffer-file-name file)
         (emacs-lisp-mode)
-        (when-let* ((issues (package-lint-buffer)))
-          (message "%s: %S" file issues)
-          (when (seq-some (lambda (issue) (eq (nth 2 issue) 'error)) issues)
-            (setq failed t)))))
+        (let ((package-lint-main-file
+               (unless (package-lint-looks-like-a-package-p)
+                 (expand-file-name "agent-chat.el" package-check-root))))
+          (when-let* ((issues (package-lint-buffer)))
+            (message "%s: %S" file issues)
+            (when (seq-some (lambda (issue) (eq (nth 2 issue) 'error)) issues)
+              (setq failed t))))))
     (when failed (error "Package lint reported diagnostics"))))
-(defun package-check-test ()
-  "Load the checkout's suites once and run them."
+(defun package-check-run-tests (runner)
+  "Load the checkout's suites once and invoke RUNNER with the ERT selector."
   (dolist (file (directory-files (expand-file-name "test" package-check-root) t "-test[.]el$"))
     (unless (featurep (intern (file-name-base file)))
       (load file nil t t)))
   ;; The archive suite opts in with separate temporary workspaces.
   (cl-progv '(agent-chat-record-history) '(nil)
-    (ert-run-tests-batch-and-exit)))
+    (funcall runner t)))
+(defun package-check-test ()
+  "Run the checkout's ERT suites and exit."
+  (package-check-run-tests #'ert-run-tests-batch-and-exit))
 ;;; check.el ends here

@@ -7,15 +7,15 @@ workspace tools. Loading the package does not start an agent process.
 ** Installation
 
 Requires Emacs 30.1 or newer, ACP 0.17.1, Ebox 3.0.0, Transient 0.11.0 and
-codex-acp 0.1.0 or newer. The package header declares Ebox as a dependency,
+acp-collection 0.1.0 or newer. The package header declares Ebox as a dependency,
 and Ebox declares Ecss as its dependency. Package.el installs these from
 your configured archives; they need no separate declarations in your init.
 If an archive does not provide them yet, follow the one-time source setup
 below before installing Agent Chat.
 
 #+begin_src emacs-lisp
-(use-package codex-acp
-  :vc (:url "https://github.com/Jamie-Cui/codex-acp.el")
+(use-package acp-collection
+  :vc (:url "https://github.com/Jamie-Cui/acp-collection.el")
   :ensure t :defer t)
 (use-package agent-chat
   :vc (:url "https://github.com/Jamie-Cui/agent-chat")
@@ -26,7 +26,7 @@ below before installing Agent Chat.
 
 Run ~M-x agent-chat~. Configure ~agent-chat-agents~ for external ACP agents;
 ~agent-chat-codex-local-backend~ selects the local Codex implementation.
-The Emacs backend uses [[https://github.com/Jamie-Cui/codex-acp.el][codex-acp.el]]
+The Emacs backend uses [[https://github.com/Jamie-Cui/acp-collection.el][acp-collection]]'s Codex adapter
 and its workspace tools. Authenticate the Codex CLI before opening a connection.
 Saved local Codex sessions open through the configured backend. The Emacs
 backend continues Desktop or CLI sessions in their local project under the
@@ -314,8 +314,9 @@ dependencies, without Consult, Perspective, Popwin or asynchronous Org preview.
 make test
 make compile
 make lint
+make coverage
 # Point to an uninstalled dependency checkout when developing both packages:
-make test EXTRA_LOAD_PATH=/path/to/codex-acp.el
+make test EXTRA_LOAD_PATH=/path/to/acp-collection.el
 #+end_src
 
 Set ~EMACS~ to an executable and ~ELPA_DIR~ to an installed package directory
@@ -324,20 +325,25 @@ when they differ from the defaults. Compilation leaves the source tree clean.
 
 [[file:.github/workflows/test.yml][GitHub Actions]] runs compilation, package lint and ERT on Emacs 30.1 for
 pushes and pull requests, and supports manual or reusable workflow calls.
-It installs archive dependencies and the Ecss, Ebox and codex-acp source
+It installs archive dependencies and the Ecss, Ebox and acp-collection source
 dependencies into an isolated package directory. Runtime minimum versions come
 from ~agent-chat.el~; source dependencies track their upstream default branches.
 GUI and optional renderer tests retain their normal environment checks.
+
+The [[file:.github/workflows/elpa-compatibility.yml][ELPA compatibility workflow]] reruns the same checks each Monday against
+fresh dependencies. ~make coverage~ runs the ERT suite under Emacs's
+~testcover~ and writes ~.build/coverage/testcover-summary.tsv~. GitHub Actions
+uploads the report as ~testcover-summary~.
 
 To reproduce the dependency setup and checks locally (requires network access):
 
 #+begin_src sh
 export ELPA_DIR="$PWD/.build/ci-elpa"
 emacs -Q --batch -l tools/ci-install-deps.el
-make compile lint test
+make compile lint test coverage
 #+end_src
 
-~recipes/agent-chat~ is a draft MELPA recipe. Submit codex-acp and any missing
+~recipes/agent-chat~ is a draft MELPA recipe. Submit acp-collection and any missing
 dependencies first. Packaging checks are preparation for maintainer review;
 this package has not been submitted to MELPA.
 

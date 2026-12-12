@@ -19,8 +19,8 @@
        (sources
         '((ecss :url "https://github.com/emacs-taf/ecss" :lisp-dir ".")
           (ebox :url "https://github.com/emacs-taf/ebox" :lisp-dir ".")
-          (codex-acp :url "https://github.com/Jamie-Cui/codex-acp.el"
-                     :lisp-dir "."))))
+          (acp-collection :url "https://github.com/Jamie-Cui/acp-collection.el"
+                          :lisp-dir "."))))
   (unless (package-built-in-p 'emacs (cadr (assq 'emacs requirements)))
     (error "CI requires Emacs %s or newer"
            (package-version-join (cadr (assq 'emacs requirements)))))
