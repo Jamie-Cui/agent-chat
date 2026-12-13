@@ -12,8 +12,8 @@
 (require 'ert)
 (defconst package-check-root
   (expand-file-name "../" (file-name-directory load-file-name)))
-;; These packages currently expose their entry libraries at checkout roots.
-(dolist (name '(ecss ebox))
+;; Include checkout roots even if older package-vc autoloads failed to load.
+(dolist (name '(ecss ebox acp-collection))
   (when-let* ((descriptor (cadr (assq name package-alist))))
     (add-to-list 'load-path (package-desc-dir descriptor))))
 (dolist (directory (split-string (or (getenv "EXTRA_LOAD_PATH") "") path-separator t))

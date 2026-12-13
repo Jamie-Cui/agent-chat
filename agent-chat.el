@@ -131,6 +131,7 @@
 (require 'ebox)
 (require 'org-latex-preview nil t)
 
+(declare-function image-size "image.c" (spec &optional pixels frame))
 (declare-function org-latex-preview-place "org-latex-preview"
                   (processing-type entries &optional numbering-offsets latex-preamble))
 (declare-function org-latex-preview-clear-cache "org-latex-preview"
@@ -5888,9 +5889,26 @@ Shortcut keys follow option kinds; responses always carry the exact option ID."
            (agent-chat--permission-request-menu session request)))))
     (pop-to-buffer buffer)))
 
+(defun agent-chat--approval-display (buffer _alist)
+  "Display BUFFER below the requesting conversation's message/draft pair."
+  (let* ((scope (transient-scope 'agent-chat--approval-menu))
+         (origin (plist-get scope :window))
+         (window-combination-limit t)
+         (window-min-height 2))
+    (unless (agent-chat--approval-context-p (plist-get scope :session) origin)
+      (user-error "The requesting Agent Chat window is no longer selected"))
+    ;; Splitting either pane splits the whole atomic pair.  Let a failed
+    ;; split signal instead of letting display-buffer reuse a neighbor.
+    (let ((panel (split-window origin nil 'below)))
+      (display-buffer-record-window 'window panel buffer)
+      (set-window-buffer panel buffer)
+      (set-window-dedicated-p panel t)
+      panel)))
+
 ;; Compact Transient layout with Codex-style approval keys.
 (transient-define-prefix agent-chat--approval-menu ()
   "Inspect and respond to an approval.  Closing makes no decision."
+  :display-action '(agent-chat--approval-display)
   [(:info (lambda () (plist-get (transient-scope) :heading)) :format "%d")]
   [["Respond" :class transient-column :setup-children
     (lambda (_) (transient-parse-suffixes

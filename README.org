@@ -181,6 +181,10 @@ the owning conversation without moving the reading cursor.  Inserting a file,
 skill or clipboard image selects the draft at its saved insertion point.
 Menus retain their originating session and reject actions after it reconnects.
 
+Pending approvals appear directly below the selected conversation, within
+its column.  Press ~q~ or switch away to defer a request.  Use ~C-c C-p~
+in the draft or message pane to reopen it.
+
 After interruption finishes, use ~? c~, ~/continue~ or ~M-x agent-chat-continue~
 to ask the agent to continue the task in a new turn in the same session. This
 works with an empty queue.

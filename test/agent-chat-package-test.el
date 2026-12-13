@@ -12,13 +12,13 @@
 (ert-deftest agent-chat-package-loads-and-compiles-without-optional-integrations ()
   (ert-with-temp-directory output
     (let* ((script (expand-file-name "check.el" output))
+           ;; Archive versions of Transient can need these macro libraries.
+           (libraries '("codex-acp" "acp" "async" "ebox" "ecss"
+                        "transient" "compat" "cond-let" "llama" "seq"))
+           (paths (delq nil (mapcar #'locate-library libraries)))
            (directories
             (cons agent-chat-package-test--root
-                  (mapcar (lambda (library)
-                            (file-name-directory
-                             (or (locate-library library)
-                                 (ert-fail (format "Missing dependency: %s" library)))))
-                          '("codex-acp" "acp" "async" "ebox" "ecss")))))
+                  (delete-dups (mapcar #'file-name-directory paths)))))
       (with-temp-file script
         (insert ";;; -*- lexical-binding: t; -*-\n")
         (prin1

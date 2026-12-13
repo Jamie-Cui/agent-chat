@@ -17,10 +17,9 @@
           (insert-file-contents (expand-file-name "agent-chat.el" root))
           (package-desc-reqs (package-buffer-info))))
        (sources
-        '((ecss :url "https://github.com/emacs-taf/ecss" :lisp-dir ".")
-          (ebox :url "https://github.com/emacs-taf/ebox" :lisp-dir ".")
-          (acp-collection :url "https://github.com/Jamie-Cui/acp-collection.el"
-                          :lisp-dir "."))))
+        '((ecss :url "https://github.com/emacs-taf/ecss")
+          (ebox :url "https://github.com/emacs-taf/ebox")
+          (acp-collection :url "https://github.com/Jamie-Cui/acp-collection.el"))))
   (unless (package-built-in-p 'emacs (cadr (assq 'emacs requirements)))
     (error "CI requires Emacs %s or newer"
            (package-version-join (cadr (assq 'emacs requirements)))))
@@ -37,11 +36,11 @@
   (dolist (name '(compat cond-let llama))
     (unless (package-installed-p name)
       (package-install name)))
-  (dolist (requirement requirements)
-    (let ((name (car requirement))
-          (version (cadr requirement)))
-      (unless (or (assq name sources) (package-installed-p name version))
-        (package-install name))))
+  ;; Resolve minimum versions so an older built-in package gets upgraded.
+  (package-download-transaction
+   (package-compute-transaction
+    nil (seq-remove (lambda (requirement) (assq (car requirement) sources))
+                    requirements)))
 
   ;; These dependencies are not all available from package archives yet.
   (dolist (source sources)
