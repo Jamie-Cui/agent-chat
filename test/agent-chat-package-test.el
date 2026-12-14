@@ -5,15 +5,39 @@
 (require 'ert)
 (require 'ert-x)
 (require 'cl-lib)
+(require 'agent-chat-vc)
 
 (defconst agent-chat-package-test--root
   (expand-file-name "../" (file-name-directory load-file-name)))
+
+(ert-deftest agent-chat-package-detects-stale-codex-dependency ()
+  (let* ((current (agent-chat-vc--requirements))
+         (old (cl-subst 'codex-acp 'acp-collection current))
+         (desc (package-desc-create :name 'agent-chat :kind 'vc :reqs old
+                                    :dir agent-chat-package-test--root))
+         (package-alist `((agent-chat ,desc))))
+    (should (assq 'acp-collection current))
+    (should-not (assq 'codex-acp current))
+    (should-error (agent-chat-vc-check) :type 'user-error)
+    (setf (package-desc-reqs desc) (reverse current))
+    (should-not (agent-chat-vc-check))))
+
+(ert-deftest agent-chat-package-recognizes-only-its-own-vc-checkout ()
+  (ert-with-temp-directory other
+    (let* ((desc (package-desc-create :name 'agent-chat :kind 'vc :dir other))
+           (package-alist `((agent-chat ,desc))))
+      (should-not (agent-chat-vc--descriptor))
+      (should-not (agent-chat-vc-check))
+      (setf (package-desc-extras desc) `((:vc-dir . ,agent-chat-package-test--root)))
+      (should (eq desc (agent-chat-vc--descriptor)))
+      (setf (package-desc-kind desc) 'single)
+      (should-not (agent-chat-vc--descriptor)))))
 
 (ert-deftest agent-chat-package-loads-and-compiles-without-optional-integrations ()
   (ert-with-temp-directory output
     (let* ((script (expand-file-name "check.el" output))
            ;; Archive versions of Transient can need these macro libraries.
-           (libraries '("codex-acp" "acp" "async" "ebox" "ecss"
+           (libraries '("acp-collection" "acp" "async" "ebox" "ecss"
                         "transient" "compat" "cond-let" "llama" "seq"))
            (paths (delq nil (mapcar #'locate-library libraries)))
            (directories

@@ -12,6 +12,8 @@
 (require 'ert)
 (defconst package-check-root
   (expand-file-name "../" (file-name-directory load-file-name)))
+(require 'agent-chat-vc (expand-file-name "tools/agent-chat-vc" package-check-root))
+(agent-chat-vc-check)
 ;; Include checkout roots even if older package-vc autoloads failed to load.
 (dolist (name '(ecss ebox acp-collection))
   (when-let* ((descriptor (cadr (assq name package-alist))))

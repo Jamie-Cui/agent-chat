@@ -37,6 +37,20 @@ Magent support is optional and requires its separate package. Its in-process
 client keeps Agent Chat's control plane local, so Magent conversations also work
 in TRAMP projects.
 
+*** Upgrading from codex-acp
+
+If Emacs reports that ~codex-acp-0.1.0~ is unavailable and then cannot load
+~agent-chat~, check that ~acp-collection~ is installed. It now provides the
+~codex-acp~ library. Updating the Git checkout directly can leave the generated
+~agent-chat-pkg.el~ pointing to the old package. Emacs reads this file before
+it loads ~agent-chat.el~.
+
+With the updated source and dependencies installed, run
+~M-x package-vc-rebuild RET agent-chat RET~ or run ~make rebuild~ from the
+installed Agent Chat checkout. Restart Emacs to finish initialization.
+For future updates, ~M-x package-vc-upgrade RET agent-chat RET~ updates
+the checkout and rebuilds its package metadata together.
+
 *** DSH backend
 
 DSH can run as a local external ACP agent. Initialize its dedicated profile
