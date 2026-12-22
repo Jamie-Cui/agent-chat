@@ -68,6 +68,8 @@
 (defvar agent-chat-mode-line--installed nil)
 (defvar agent-chat-mode-line--entry nil
   "Cached [total running waiting failed background render] counts and UI.")
+(defvar-local agent-chat-mode-line--counted nil
+  "Pair of status and background task count last included for this composer.")
 (defvar agent-chat-mode-line-mode)
 
 (defvar agent-chat-mode-line--mode-line
@@ -130,21 +132,26 @@
   (setq agent-chat-mode-line--spinner-timer nil
         agent-chat-mode-line--spinner-index 0))
 
+(defun agent-chat-mode-line--contribution ()
+  "Return this composer's status and number of background tasks."
+  (let ((tasks (agent-chat--background-tasks agent-chat--session)))
+    (cons (agent-chat-mode-line--status) (if (vectorp tasks) (length tasks) 0))))
+
 (defun agent-chat-mode-line--collect (excluded-buffer)
   "Count all composer buffers except EXCLUDED-BUFFER."
   (let ((entry (vector 0 0 0 0 0 nil)))
     (dolist (buffer (buffer-list))
-      (when (and (buffer-live-p buffer) (not (eq buffer excluded-buffer)))
+      (when (and (buffer-live-p buffer) (not (eq buffer excluded-buffer))
+                 (provided-mode-derived-p (buffer-local-value 'major-mode buffer)
+                                          'agent-chat-mode))
         (with-current-buffer buffer
-          ;; The messages and queue buffers are views, not extra sessions.
-          (when (derived-mode-p 'agent-chat-mode)
-            (let* ((status (agent-chat-mode-line--status))
-                   (index (pcase status ('running 1) ('waiting 2) ('failed 3))))
-              (cl-incf (aref entry 0))
-              (when-let* ((tasks (agent-chat--background-tasks agent-chat--session))
-                          ((vectorp tasks)))
-                (cl-incf (aref entry 4) (length tasks)))
-              (when index (cl-incf (aref entry index))))))))
+          (setq agent-chat-mode-line--counted (agent-chat-mode-line--contribution))
+          (cl-incf (aref entry 0))
+          (cl-incf (aref entry 4) (cdr agent-chat-mode-line--counted))
+          (pcase (car agent-chat-mode-line--counted)
+            ('running (cl-incf (aref entry 1)))
+            ('waiting (cl-incf (aref entry 2)))
+            ('failed (cl-incf (aref entry 3)))))))
     entry))
 
 (defun agent-chat-mode-line--refresh (&optional excluded-buffer)
@@ -165,14 +172,21 @@
   '(agent-chat--publish agent-chat--begin-connection agent-chat--disconnect)
   "Functions after which conversation activity may have changed.")
 
-(defun agent-chat-mode-line--refresh-h (&rest _arguments)
-  "Refresh after a conversation opens or changes state."
-  (when agent-chat-mode-line-mode
+(defun agent-chat-mode-line--refresh-h (&rest arguments)
+  "Refresh on connection changes or when a composer's counts change.
+Connection callbacks have ARGUMENTS and may run outside their composer.
+Ordinary streaming publishes have none and rarely affect the indicator."
+  (when (and agent-chat-mode-line-mode
+             (or arguments
+                 (not (derived-mode-p 'agent-chat-mode))
+                 (not (equal agent-chat-mode-line--counted
+                             (agent-chat-mode-line--contribution)))))
     (agent-chat-mode-line--refresh)))
 
 (defun agent-chat-mode-line--leave-buffer-h ()
   "Exclude a composer before it is killed or changes major mode."
   (when (derived-mode-p 'agent-chat-mode)
+    (setq agent-chat-mode-line--counted nil)
     (agent-chat-mode-line--refresh (current-buffer))))
 
 (defun agent-chat-mode-line--render ()
