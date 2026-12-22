@@ -7,6 +7,9 @@
   (let ((session (agent-chat-conversation-test-session owner)))
     (setf (agent-chat--session-agent session) agent
           (agent-chat--session-client session) (acp-make-client :command "cat"))
+    (when (eq agent 'codex)
+      (push '(:prompt-suggestion . codex-acp-request-prompt-suggestion)
+            (agent-chat--session-client session)))
     (setq agent-chat--adapter (lambda (request emit) (agent-chat--send session request emit)))
     session))
 

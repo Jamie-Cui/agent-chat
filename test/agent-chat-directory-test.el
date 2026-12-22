@@ -65,7 +65,7 @@
                                                   '((outcome . "cancelled"))))))))
 
 (ert-deftest agent-chat-directory-test-transient-focus-bypass-and-draft ()
-  "Bypass grants pending and future directory requests until prompts resume."
+  "Directory grants require explicit approval even with bypass enabled."
   (agent-chat-directory-test--transport
     (let ((agent-chat--permission-auto-queue nil)
           (agent-chat--permission-auto-timer nil)
@@ -131,8 +131,11 @@
                       (switch-to-buffer owner)
                       (should (equal "? Approval 1" (nth 2 (agent-chat--header-line))))
                       (agent-chat-permissions)
-                      ;; Enabling bypass also settles this already pending request.
+                      ;; Bypass cannot grant access to a new tree.
                       (call-interactively (nth 2 (assoc "!" (plist-get (transient-scope) :respond)))))
+                    (should (agent-chat--session-permissions session))
+                    (should-not (codex-acp-allowed-directories client))
+                    (agent-chat--respond session 1 "allow-directory-turn")
                     (should (equal (codex-acp-allowed-directories client) (list notes)))
                     (should-not (map-elt client :codex-acp-allowed-directories))
                     (should-not (agent-chat--session-permissions session))
@@ -149,12 +152,15 @@
                     (should-not (string-match-p "Approval" (nth 2 (agent-chat--header-line))))
                     (when (transient-active-prefix 'agent-chat--approval-menu)
                       (transient--emergency-exit :test-next-request))
-                    ;; Future directory requests also bypass in a background conversation.
+                    ;; A new request stays pending in a background conversation.
                     (with-temp-buffer
                       (switch-to-buffer (current-buffer))
                       (codex-acp--tool-call
                        state 3 (agent-chat-directory-test--call "tramp_list_directory" other)))
                     (switch-to-buffer owner)
+                    (should (agent-chat--session-permissions session))
+                    (should (equal (codex-acp-allowed-directories client) (list notes)))
+                    (agent-chat--respond session 3 "allow-directory-turn")
                     (should (equal (codex-acp-allowed-directories client) (list notes other)))
                     (should-not (map-elt (codex-acp--state-client state) :codex-acp-allowed-directories))
                     (should-not (agent-chat--session-permissions session))

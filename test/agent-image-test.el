@@ -274,6 +274,8 @@
 (ert-deftest agent-image-test-initialize-advertises-image-input ()
   (let* ((state (codex-acp--state-create))
          (client (list (cons :codex-acp-state state))) result)
+    ;; Mirror the live bridge: initialization negotiates capabilities on CLIENT.
+    (setf (codex-acp--state-client state) client)
     (cl-letf (((symbol-function 'codex-acp--rpc)
                (lambda (_state _method _params success &rest _) (funcall success nil)))
               ((symbol-function 'codex-acp--write) #'ignore))

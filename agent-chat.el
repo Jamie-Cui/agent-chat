@@ -58,12 +58,12 @@
 ;; enabling.  Bypass uses only advertised allow_once options; ? ! restores
 ;; prompts.  A new connection starts with bypass off.
 ;; Emacs Codex file tools ask for extra directory access in the same approval
-;; popup: y allows for this turn, a until reconnect, d rejects.  Bypass selects
-;; the turn-scoped option.  Approval retries the paused operation in the same turn;
+;; popup: y allows for this turn, a until reconnect, d rejects.  Directory
+;; grants never bypass approval.  Approval retries the operation in the same turn;
 ;; the conversation and draft stay intact.  Each grant expires at its chosen scope.
 ;; While a turn runs, submitted prompts queue in FIFO order.  Use ? Queue
 ;; to edit or withdraw pending prompts.  Steer adds a queued prompt to the
-;; active Emacs Codex or Antigravity CLI turn.  Interruptions and failures
+;; active Emacs Codex, Magent or Antigravity CLI turn.  Interruptions and failures
 ;; pause the queue; reconnecting never automatically replays pending prompts.
 ;; Use the queue panel's Continue button or ? R to continue automatic delivery.
 ;; In the queue list, d withdraws, e edits, s steers, r resumes and c clears.
@@ -109,7 +109,9 @@
 ;;; Code:
 (require 'cl-lib)
 (require 'subr-x)
+(require 'warnings)
 (require 'map)
+(require 'iso8601)
 (require 'font-lock)
 (require 'browse-url)
 (require 'url-util)
@@ -166,6 +168,8 @@
 (declare-function ns-insert-working-text "ns-win" ())
 (declare-function ns-delete-working-text "ns-win" ())
 (declare-function codex-acp-agent-capabilities "codex-acp" (client))
+(declare-function codex-acp-request-prompt-suggestion "codex-acp"
+                  (client session-id turn-id success failure))
 (defvar ns-working-overlay)
 (defvar ns-working-text)
 
@@ -204,6 +208,18 @@ Clicking a group overrides this default for that group in the current buffer.
 Changes apply to untouched groups in existing panes on the next redraw.
 Expand a group or entry before selecting its detailed text for copying."
   :type 'boolean
+  :group 'agent-chat)
+
+(defcustom agent-chat-prompt-time-format
+  '("[%Y-%m-%d %a %H:%M]" "[%m-%d %H:%M]" "[%H:%M]")
+  "Local send time shown at the top right of each user message.
+Use a single `format-time-string' format, or a list in order of
+preference.  The first single-line result that fits beside at least
+24 columns of prompt text is used.  Nil hides the time column.
+Changes apply on the next redraw."
+  :type '(choice (const :tag "Hide timestamps" nil)
+                 (string :tag "One format")
+                 (repeat :tag "Formats in order of preference" string))
   :group 'agent-chat)
 
 (defcustom agent-chat-stream-refresh-interval 0.1
@@ -385,6 +401,13 @@ An absent index follows `agent-chat-process-groups-expand-by-default'.")
 (defvar-local agent-chat--adapter nil)
 (defvar-local agent-chat--label nil)
 
+(defvar-local agent-chat--render-cache nil
+  "Layout key paired with a vector of rendered blocks and separators.")
+(defvar-local agent-chat--render-block-cache nil
+  "Geometry and rendered message blocks retained across streamed updates.
+Only blocks in the current history are retained; changed entries are compared
+against copied data because ACP updates mutate entry plists in place.")
+
 (defconst agent-chat--spinner-frames
   ["⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏"]
   "Dot spinner frames, matching the global activity indicator.")
@@ -413,6 +436,12 @@ An absent index follows `agent-chat-process-groups-expand-by-default'.")
   (setf (agent-chat--state-history state)
         (append (agent-chat--state-history state)
                 (list (list :role role :text (substring-no-properties text))))))
+
+(defun agent-chat--set-tool-entry (entry event)
+  "Apply a merged tool EVENT to ENTRY without changing its original turn."
+  (setf (plist-get entry :text) (substring-no-properties (plist-get event :text))
+        (plist-get entry :tool-status) (plist-get event :status)
+        (plist-get entry :detail) (plist-get event :detail)))
 
 (defun agent-chat--event (state token event &optional directory)
   "Apply EVENT only while TOKEN identifies STATE's active request in DIRECTORY."
@@ -456,11 +485,7 @@ An absent index follows `agent-chat-process-groups-expand-by-default'.")
                                    :tool-status nil :detail nil))
                  (setf (agent-chat--state-history state)
                        (append (agent-chat--state-history state) (list entry))))
-               (setf (plist-get entry :text) (substring-no-properties text)
-                     (plist-get entry :tool-id) id
-                     (plist-get entry :turn) token
-                     (plist-get entry :tool-status) (plist-get event :status)
-                     (plist-get entry :detail) (plist-get event :detail)))
+               (agent-chat--set-tool-entry entry event))
            (agent-chat--append state 'tool text)))
         ('error (agent-chat--append state 'error text)))
       (when (memq type '(done error))
@@ -469,6 +494,10 @@ An absent index follows `agent-chat-process-groups-expand-by-default'.")
               (agent-chat--state-token state) nil
               (agent-chat--state-cancel state) nil))
       (agent-chat--state-publish state))))
+
+(defun agent-chat--prompt-entry (prompt)
+  "Make a history entry when PROMPT leaves the draft or queue."
+  (list :role 'user :text (agent-chat--image-copy prompt) :sent-at (current-time)))
 
 (defun agent-chat--submit (state adapter prompt directory)
   "Submit PROMPT in DIRECTORY through ADAPTER, updating STATE."
@@ -479,12 +508,12 @@ An absent index follows `agent-chat-process-groups-expand-by-default'.")
   (when (string-empty-p (string-trim prompt))
     (user-error "Prompt is empty"))
   (let ((token (make-symbol "request"))
-        (display (agent-chat--image-copy prompt))
+        (entry (agent-chat--prompt-entry prompt))
         (history (copy-tree (agent-chat--state-history state))))
-    (agent-chat--append state 'user prompt)
-    (setf (plist-get (car (last (agent-chat--state-history state))) :text)
-          display)
-    (setf (agent-chat--state-token state) token
+    (dolist (item history) (cl-remf item :sent-at))
+    (setf (agent-chat--state-history state)
+          (append (agent-chat--state-history state) (list entry))
+          (agent-chat--state-token state) token
           (agent-chat--state-status state) 'running)
     (agent-chat--state-publish state)
     (condition-case err
@@ -1827,26 +1856,26 @@ fences retain literal contents.  The history model keeps unchanged source."
                          (if (eq role 'user)
                              (propertize indent 'face 'agent-chat-user)
                            indent)))
-         (process (memq role '(reasoning tool)))
+         (process (memq role '(reasoning tool subagent)))
          (expanded (or full (memq index agent-chat--expanded)))
-         (detail (if (eq role 'tool) (or (plist-get entry :detail) text) text))
+         (detail (if (memq role '(tool subagent)) (or (plist-get entry :detail) text) text))
          (body
           (if (and process (not full))
               (concat
                (propertize
                 (concat (if expanded "▾ " "▸ ")
-                        (if (eq role 'reasoning) "Reasoning · " "Tool · ")
+                        (pcase role ('reasoning "Reasoning · ") ('tool "Tool · ") (_ ""))
                         (truncate-string-to-width
                          (replace-regexp-in-string "[\n\r\t ]+" " "
                                                    (string-trim (plist-get entry :text)))
                          (max 8 (min 72 (- (window-body-width) 10))) nil nil "…"))
                 'agent-chat-entry index)
-               (when expanded
+               (when (and expanded (not (string-empty-p detail)))
                  (concat "\n" (agent-chat--prefix-lines
                                (copy-sequence detail) "  " "  " "  "))))
             (let* ((text (agent-chat--prefix-lines
                           (copy-sequence
-                           (if (and full (eq role 'tool) (plist-get entry :detail))
+                           (if (and full (memq role '(tool subagent)) (plist-get entry :detail))
                                (concat text "\n" (plist-get entry :detail)) text))
                           (if (string-suffix-p "\n" prefix) continuation "")
                           continuation continuation))
@@ -1862,10 +1891,13 @@ fences retain literal contents.  The history model keeps unchanged source."
                         ('user 'agent-chat-user)
                         ('error 'agent-chat-error)
                         ('notice 'agent-chat-muted)
+                        ('subagent 'font-lock-function-name-face)
                         ('tool (if (equal (plist-get entry :tool-status) "failed")
                                    'agent-chat-error 'agent-chat-muted))
                         ('reasoning 'agent-chat-muted))))
       (add-face-text-property 0 (length body) face t body))
+    (when (and (eq role 'subagent) (not full))
+      (put-text-property 0 (length body) 'agent-chat-fold-entry index body))
     body)))
 
 (defun agent-chat--format-permission (entry)
@@ -1976,6 +2008,13 @@ FULL includes pending approvals and details without grouping."
   "Agent selected by default when opening a conversation."
   :type 'symbol :group 'agent-chat)
 
+(defcustom agent-chat-new-same-window t
+  "Whether `agent-chat-new' opens the new conversation in the selected window.
+From either conversation pane, reuse both panes and focus the new draft.
+If nil or the window is dedicated, let `pop-to-buffer' choose the window
+according to `display-buffer-alist'."
+  :type 'boolean :group 'agent-chat)
+
 (defcustom agent-chat-codex-local-backend 'external
   "Backend for new Codex conversations and history in local projects.
 `external' starts the configured `codex-acp' command; `emacs' uses
@@ -2025,6 +2064,8 @@ Manual completion with TAB or `completion-at-point' is always available."
 (declare-function magent-acp-make-client "magent-acp" (&optional context-buffer))
 (declare-function magent-runtime-ensure-initialized "magent-runtime" ())
 (declare-function codex-acp-make-client "codex-acp" (&optional buffer scope))
+(declare-function codex-acp-watch-background "codex-acp" (client observer))
+(declare-function codex-acp-stop-background-terminal "codex-acp" (client id success failure))
 (declare-function codex-acp-steer-ready-p "codex-acp" (client))
 (declare-function codex-acp-steer "codex-acp" (client session-id prompt success failure))
 (declare-function codex-acp-workspace-change-supported-p "codex-acp" (client))
@@ -2037,10 +2078,23 @@ Manual completion with TAB or `completion-at-point' is always available."
   model mode config-options commands title tools permissions pending-updates
   busy cancelling emit stopped timers sentinel-installed startup replaying)
 
+(cl-defstruct (agent-chat--activity (:constructor agent-chat--activity-create))
+  pending-tools watching background children)
+
+(defvar agent-chat--activities (make-hash-table :test #'eq :weakness 'key)
+  "Work that outlives a prompt, keyed by the owning session object.")
+
+(defun agent-chat--activity-for (session)
+  "Get SESSION's activity without changing the layout of live sessions."
+  (or (gethash session agent-chat--activities)
+      (puthash session (agent-chat--activity-create) agent-chat--activities)))
+
 (defvar agent-chat--session-archives (make-hash-table :test #'eq :weakness 'key)
   "Archive state owned by each session without changing its transport object.")
 
 (defvar-local agent-chat--session nil)
+(defvar-local agent-chat--workspace-candidate nil
+  "Uncommitted replacement connection during a workspace fork.")
 (defvar-local agent-chat--rename-pending nil
   "Session whose title rename is awaiting a response in this buffer.")
 (defvar-local agent-chat--startup-pending nil
@@ -2056,11 +2110,6 @@ Manual completion with TAB or `completion-at-point' is always available."
 Keeping the session identity prevents a replacement connection inheriting it.")
 (defvar-local agent-chat--scope 'directory
   "Conversation scope: `directory' for a project, or `host' for general use.")
-(defvar-local agent-chat--render-cache nil)
-(defvar-local agent-chat--render-block-cache nil
-  "Geometry and rendered message blocks retained across streamed updates.
-Only blocks in the current history are retained; changed entries are compared
-against copied data because ACP updates mutate entry plists in place.")
 (defvar-local agent-chat--render-timer nil)
 (defvar-local agent-chat--render-finished-at 0.0)
 (defvar-local agent-chat--render-duration 0.0)
@@ -2069,7 +2118,11 @@ against copied data because ACP updates mutate entry plists in place.")
   "Create Antigravity CLI's ACP client for BUFFER."
   (unless (require 'agy-acp nil t)
     (user-error "Install or update acp-collection for Antigravity CLI"))
-  (agy-acp-make-client buffer))
+  (let ((client (agy-acp-make-client buffer)))
+    ;; Older adapters support the second-prompt transport too.
+    (unless (or (map-contains-key client :steer) (map-elt client :acp-tramp-session))
+      (nconc client (list (cons :steer 'prompt))))
+    client))
 
 (defun agent-chat--magent-client (buffer)
   "Create Magent's in-process ACP client for BUFFER, without its shell UI."
@@ -2086,6 +2139,76 @@ against copied data because ACP updates mutate entry plists in place.")
   "Create local Codex with Emacs tools across BUFFER's host."
   (require 'codex-acp)
   (codex-acp-make-client buffer 'host))
+
+(defun agent-chat--advertises-p (session key)
+  "Check SESSION's ACP session capability KEY, including empty objects."
+  (let ((value (map-elt (map-elt (agent-chat--session-capabilities session)
+                                 'sessionCapabilities) key :absent)))
+    (or (eq value t) (listp value) (hash-table-p value))))
+
+(defun agent-chat--capability (session feature)
+  "Resolve FEATURE to a flag or operation on SESSION's actual client.
+Use ACP for negotiated features and client callbacks for extensions.
+Read live state here, including capabilities changed after initialization."
+  (when session
+    (let* ((client (agent-chat--session-client session))
+           (caps (agent-chat--session-capabilities session))
+           (codex (map-elt client :codex-acp-state)))
+      (pcase feature
+        ('load (eq (map-elt caps 'loadSession) t))
+        ((or 'list 'resume) (agent-chat--advertises-p session feature))
+        ('fork (and (agent-chat--capability session 'load)
+                    (agent-chat--advertises-p session 'fork)))
+        ('image (eq (map-nested-elt caps '(promptCapabilities image)) t))
+        ('rename
+         (cond ((and codex (fboundp 'codex-acp-rename-session)) 'bridge)
+               ((agent-chat--advertises-p session 'title) 'title)
+               ((seq-some (lambda (cmd) (equal (map-elt cmd 'name) "rename"))
+                          (agent-chat--session-commands session)) 'command)))
+        ('quota (or (map-elt client :account-quota-reader)
+                    (and (eq (map-nested-elt caps '(_meta codexRateLimits)) t)
+                         (fboundp 'codex-acp-read-rate-limits))))
+        ('suggest (or (map-elt client :prompt-suggestion)
+                      (and codex (fboundp 'codex-acp-request-prompt-suggestion)
+                           #'codex-acp-request-prompt-suggestion)))
+        ('watch (or (map-elt client :watch-background)
+                    (and (map-elt client :codex-acp-native-directory)
+                         (fboundp 'codex-acp-watch-background) #'codex-acp-watch-background)))
+        ('stop-terminal
+         (or (map-elt client :stop-background-terminal)
+             (and (map-elt client :codex-acp-native-directory)
+                  (fboundp 'codex-acp-stop-background-terminal)
+                  #'codex-acp-stop-background-terminal)))
+        ((or 'steer 'steer-method)
+         ;; An idle adapter may support Steer without an eligible turn.
+         (if-let* ((method (map-elt client :steer)))
+             (let ((ready (map-elt client :steer-ready-p)))
+               (when (or (eq feature 'steer-method) (not ready)
+                         (funcall ready client (agent-chat--session-id session)))
+                 method))
+           (and (fboundp 'codex-acp-steer-ready-p)
+                (fboundp 'codex-acp-steer)
+                (if (eq feature 'steer-method) codex (codex-acp-steer-ready-p client))
+                #'codex-acp-steer)))
+        ('workspace-blocker (map-elt client :workspace-blocker))
+        ('workspace
+         (or (map-elt client :change-workspace)
+             (and (map-elt client :workspace-forker)
+                  (agent-chat--capability session 'fork) 'fork)
+             (and (fboundp 'codex-acp-workspace-change-supported-p)
+                  (fboundp 'codex-acp-change-workspace)
+                  (codex-acp-workspace-change-supported-p client)
+                  #'agent-chat--codex-change-workspace)))))))
+
+(defun agent-chat--codex-change-workspace (client _id directory success failure)
+  "Move CLIENT to DIRECTORY and report SUCCESS or FAILURE."
+  (codex-acp-change-workspace client directory success failure))
+
+(defun agent-chat--workspace-candidate-p (session)
+  "Whether SESSION is still the provisional connection for its buffer."
+  (let ((buffer (agent-chat--session-buffer session)))
+    (and (buffer-live-p buffer)
+         (eq session (buffer-local-value 'agent-chat--workspace-candidate buffer)))))
 
 (defun agent-chat--live-p (session)
   "Whether SESSION still belongs to its live conversation buffer."
@@ -2147,14 +2270,31 @@ Request failures and process exits have separate, explicit error paths."
   (if (stringp error-data) error-data
     (format "%s" (or (map-elt error-data 'message) error-data))))
 
+(defun agent-chat--reconnect-startup (session)
+  "Return the action to restore SESSION without starting a new conversation."
+  (when session
+    (let ((id (agent-chat--session-id session))
+          (phase (agent-chat--session-phase session))
+          (startup (agent-chat--session-startup session)))
+      (cond
+       ((eq phase 'changing-workspace) nil)
+       ;; Don't tear down a working connection that cannot be restored.
+       ((and (eq phase 'ready) (not (agent-chat--restore-method session))) nil)
+       ;; The process can die before a pending load receives its ID.
+       ((and (or (null id) (eq phase 'failed))
+             (eq (plist-get startup :action) 'load)
+             (stringp (plist-get startup :id))
+             (not (string-blank-p (plist-get startup :id))))
+        startup)
+       ;; A completed fork must not reapply its initial model settings.
+       ((and (stringp id) (not (string-blank-p id)))
+        (list :action 'load :id id :reconnect t))))))
+
 (defun agent-chat--retry-load-startup (session)
   "Return the saved load action to retry when SESSION failed."
-  (when (and session (eq (agent-chat--session-phase session) 'failed))
-    (let ((startup (agent-chat--session-startup session)))
-      (and (eq (plist-get startup :action) 'load)
-           (stringp (plist-get startup :id))
-           (not (string-empty-p (plist-get startup :id)))
-           startup))))
+  (and session (eq (agent-chat--session-phase session) 'failed)
+       (eq (plist-get (agent-chat--session-startup session) :action) 'load)
+       (agent-chat--reconnect-startup session)))
 
 (defun agent-chat--connection-error (session error-data)
   "Record a connection failure for SESSION using ERROR-DATA."
@@ -2168,12 +2308,28 @@ Request failures and process exits have separate, explicit error paths."
     (agent-chat--notice session (agent-chat--error-text error-data))))
 
 (defun agent-chat--archive-issue (session error-data)
-  "Report an archive failure for SESSION without stopping its conversation."
-  (let ((reason (error-message-string error-data))
-        (archive (agent-chat--session-archive session)))
+  "Log an archive failure for SESSION without touching its transcript."
+  (let* ((archive (agent-chat--session-archive session))
+         ;; An arity error can contain a whole closure, including prompt data.
+         (reason (if (eq (car error-data) 'wrong-number-of-arguments)
+                     (format "Wrong number of arguments (%s)" (nth 2 error-data))
+                   (error-message-string error-data))))
     (unless (and archive (equal reason (agent-chat-archive-error archive)))
       (when archive (setf (agent-chat-archive-error archive) reason))
-      (agent-chat--notice session (concat "History archive: " reason)))))
+      ;; Don't open a warning window in the middle of a streamed response.
+      (let ((warning-minimum-level :error))
+        (condition-case err
+            (display-warning 'agent-chat (concat "History archive: " reason) :warning)
+          (error (message "History archive: %s (could not log warning: %s)"
+                          reason (error-message-string err))))))))
+
+(defmacro agent-chat--with-archive-warning (session &rest body)
+  "Run optional history work in BODY and warn on errors for SESSION.
+Keep transport callbacks and required handoff checks outside this boundary."
+  (declare (indent 1) (debug t))
+  `(condition-case err
+       (progn ,@body)
+     (error (agent-chat--archive-issue ,session err))))
 
 (defun agent-chat--session-archive (session)
   "Return the local archive associated with SESSION, if any."
@@ -2190,11 +2346,9 @@ Request failures and process exits have separate, explicit error paths."
 (defun agent-chat--archive-flush (session)
   "Save SESSION's pending events while leaving failed writes available to retry."
   (when-let* ((archive (agent-chat--session-archive session)))
-    (condition-case err
-        (progn
-          (agent-chat-archive-flush archive)
-          (setf (agent-chat-archive-error archive) nil))
-      ((file-error json-error) (agent-chat--archive-issue session err)))))
+    (agent-chat--with-archive-warning session
+      (agent-chat-archive-flush archive)
+      (setf (agent-chat-archive-error archive) nil))))
 
 (defun agent-chat--image-origin-key (entry)
   "Identify an assistant ENTRY across replays when its content and ID agree."
@@ -2254,7 +2408,23 @@ Request failures and process exits have separate, explicit error paths."
          "open ? a to authenticate")
         ((memq phase '(connecting selecting authenticating))
          "wait for the current connection or session selection to finish")
-        (t "open ? l to choose a saved session or ? r to start a new session"))))))
+        ((agent-chat--reconnect-startup session)
+         "use ? r to reconnect to the same session")
+        (t "open ? l to choose a saved session or ? n to start a new conversation"))))))
+
+(defun agent-chat--process-exited (session status code)
+  "Pause SESSION and report its process STATUS and exit or signal CODE."
+  (when (agent-chat--live-p session)
+    (let ((reason (format "Agent process exited (%s %d)"
+                          (if (eq status 'signal) "signal" "exit code") code)))
+      (with-current-buffer (agent-chat--session-buffer session)
+        (agent-chat--drop-workspace-candidate)
+        (agent-chat--queue-pause reason)
+        (if (agent-chat--session-busy session)
+            (agent-chat--finish-turn session (list :type 'error :text reason) t)
+          (agent-chat--append agent-chat--state 'error reason)))
+      (setf (agent-chat--session-phase session) 'disconnected)
+      (agent-chat--refresh-session session))))
 
 (defun agent-chat--request (session request success &optional failure timeout)
   "Send REQUEST on SESSION; invoke SUCCESS or FAILURE exactly once.
@@ -2269,7 +2439,7 @@ Callbacks from closed/replaced sessions cannot modify the current session."
                (cancel-timer timer)
                (setf (agent-chat--session-timers session)
                      (delq timer (agent-chat--session-timers session))))
-             (when (agent-chat--live-p session)
+             (when (or (agent-chat--live-p session) (agent-chat--workspace-candidate-p session))
                (with-current-buffer (agent-chat--session-buffer session)
                  (funcall callback value)))))
          (failed (value)
@@ -2295,15 +2465,37 @@ Callbacks from closed/replaced sessions cannot modify the current session."
               (set-process-query-on-exit-flag process nil)
               (add-function :after (process-sentinel process)
                             (lambda (proc _event)
-                              (when (and (memq (process-status proc) '(exit signal))
-                                         (agent-chat--live-p session))
-                                (with-current-buffer (agent-chat--session-buffer session)
-                                  (agent-chat--queue-pause "Agent process exited"))
-                                (agent-chat--finish-turn
-                                 session '(:type error :text "Agent process exited") t)
-                                (setf (agent-chat--session-phase session) 'disconnected)
-                                (agent-chat--refresh-session session))))))
+                              (when (memq (process-status proc) '(exit signal))
+                                (agent-chat--process-exited
+                                 session (process-status proc) (process-exit-status proc)))))))
         (error (failed (error-message-string err)))))))
+
+(defun agent-chat--session-ready (session)
+  "Mark SESSION ready and observe supported background work between prompts."
+  (setf (agent-chat--session-phase session) 'ready)
+  (let ((client (agent-chat--session-client session)))
+    (when-let* ((watch (agent-chat--capability session 'watch)))
+      (let ((activity (agent-chat--activity-for session))
+            (id (agent-chat--session-id session)))
+        (condition-case err
+            (progn
+              (funcall watch client
+               (lambda (tasks)
+                 (when (and (agent-chat--live-p session)
+                            (equal id (agent-chat--session-id session))
+                            (eq (agent-chat--session-phase session) 'ready))
+                   (setf (agent-chat--activity-background activity)
+                         (if (vectorp tasks) tasks 'unknown))
+                   (agent-chat--refresh-session session))))
+              (setf (agent-chat--activity-watching activity) watch))
+          ;; A local project can also restore an older Emacs-tools thread.
+          (user-error (message "Agent Chat: %s" (error-message-string err))))))))
+
+(defun agent-chat--background-tasks (session)
+  "Return SESSION's task vector, `unknown' or nil when not monitored."
+  (when-let* ((activity (gethash session agent-chat--activities))
+              ((eq (agent-chat--session-phase session) 'ready)))
+    (agent-chat--activity-background activity)))
 
 (defun agent-chat--new-session (session)
   "Create a new ACP session after SESSION's handshake/authentication."
@@ -2324,12 +2516,12 @@ Callbacks from closed/replaced sessions cannot modify the current session."
              (progn
                (agent-chat--archive-open session 'new)
                (when handoff (agent-chat--handoff-accept session startup handoff)))
-           ((file-error json-error user-error)
+           (error
             (if handoff
                 (agent-chat--connection-error session (error-message-string err))
               (agent-chat--archive-issue session err))))
          (unless (eq (agent-chat--session-phase session) 'failed)
-           (setf (agent-chat--session-phase session) 'ready)
+           (agent-chat--session-ready session)
            (let ((pending (agent-chat--session-pending-updates session)))
              (setf (agent-chat--session-pending-updates session) nil)
              (dolist (notification (nreverse pending))
@@ -2347,6 +2539,73 @@ Callbacks from closed/replaced sessions cannot modify the current session."
          (agent-chat--connection-error session err)))
      agent-chat-connect-timeout)))
 
+(defun agent-chat--parse-prompt-time (value)
+  "Return the time of an explicit, zoned ISO 8601 timestamp VALUE."
+  (when (and (stringp value)
+             (string-match-p
+              (rx bos (= 4 digit) "-" (= 2 digit) "-" (= 2 digit)
+                  "T" (= 2 digit) ":" (= 2 digit) ":" (= 2 digit)
+                  (? "." (+ digit)) (or "Z" (seq (or "+" "-") (= 2 digit) ":" (= 2 digit))) eos)
+              value))
+    (condition-case nil
+        (let* ((parts (iso8601-parse value))
+               (time (encode-time parts)))
+          ;; Reject dates that encode-time silently normalizes.
+          (when (equal (substring value 0 19)
+                       (format-time-string "%FT%T" time (decoded-time-zone parts)))
+            time))
+      ((wrong-type-argument args-out-of-range) nil))))
+
+(defun agent-chat--update-prompt-time (update)
+  "Read an original message timestamp, if supplied in UPDATE."
+  (or (agent-chat--parse-prompt-time (map-elt update 'timestamp))
+      (agent-chat--parse-prompt-time (map-elt update 'createdAt))))
+
+(defun agent-chat--archived-prompt-time (event)
+  "Read the dispatch time of a recorded prompt EVENT.
+Older Steer events were logged on acknowledgement, possibly much later."
+  (agent-chat--parse-prompt-time
+   (or (alist-get 'sentAt event)
+       (and (equal (alist-get 'kind event) "user prompt") (alist-get 'time event)))))
+
+(defun agent-chat--archived-prompt-text (event cwd)
+  "Return the exact text of a text-only prompt EVENT recorded in CWD."
+  (let ((blocks (agent-chat-archive-display-payload (alist-get 'payload event) cwd)))
+    (cond ((stringp blocks) blocks)
+          ((and (vectorp blocks)
+                (seq-every-p (lambda (block) (equal (map-elt block 'type) "text")) blocks))
+           (mapconcat (lambda (block) (map-elt block 'text)) blocks "")))))
+
+(defun agent-chat--match-prompt-events (texts events cwd)
+  "Align replayed TEXTS with prompt EVENTS in CWD, leaving uncertain matches nil."
+  (let ((recorded (mapcar (lambda (event) (agent-chat--archived-prompt-text event cwd))
+                          events)))
+    (if (equal texts recorded) events
+      ;; A partial archive may be missing earlier turns or contain gaps.
+      ;; Require uniqueness on both sides, including prompts already dated.
+      (let ((by-text (make-hash-table :test #'equal))
+            (counts (make-hash-table :test #'equal)))
+        (dolist (text texts) (cl-incf (gethash text counts 0)))
+        (cl-loop for text in recorded for event in events
+                 do (push event (gethash text by-text)))
+        (cl-loop for text in texts for matches = (gethash text by-text)
+                 collect (and (= (gethash text counts) 1) (not (cdr matches)) (car matches)))))))
+
+(defun agent-chat--restore-prompt-times (session)
+  "Fill missing times from unambiguous local prompt records for SESSION."
+  (with-current-buffer (agent-chat--session-buffer session)
+    (when-let* ((archive (agent-chat--session-archive session))
+                (cwd (agent-chat--session-cwd session))
+                (prompts (seq-filter (lambda (entry) (eq (plist-get entry :role) 'user))
+                                     (agent-chat--state-history agent-chat--state)))
+                ((seq-some (lambda (entry) (not (plist-get entry :sent-at))) prompts)))
+      (let* ((texts (mapcar (lambda (entry) (plist-get entry :text)) prompts))
+             (events (agent-chat-archive-prompt-events archive cwd))
+             (matches (agent-chat--match-prompt-events texts events cwd)))
+        (cl-loop for entry in prompts for event in matches
+                 when (and event (not (plist-get entry :sent-at)))
+                 do (setf (plist-get entry :sent-at) (agent-chat--archived-prompt-time event)))))))
+
 (defun agent-chat--replay-update (session update)
   "Import historical ACP UPDATE into SESSION; render when loading finishes."
   (with-current-buffer (agent-chat--session-buffer session)
@@ -2360,40 +2619,37 @@ Callbacks from closed/replaced sessions cannot modify the current session."
       (cond
        (role
         (let* ((text (agent-chat--content-text (map-elt update 'content) (eq role 'user)))
+               (time (and (eq role 'user) (agent-chat--update-prompt-time update)))
                (last (car (last (agent-chat--state-history state)))))
           (if (and (eq (plist-get last :role) role)
                    (equal (plist-get last :message-id) id))
-              (setf (plist-get last :text) (concat (plist-get last :text) text))
+              (progn
+                (setf (plist-get last :text) (concat (plist-get last :text) text))
+                (when (and time (not (plist-get last :sent-at)))
+                  (setf (plist-get last :sent-at) time)))
             (setf (agent-chat--state-history state)
                   (append (agent-chat--state-history state)
-                          (list (list :role role :text text
-                                      :message-id id)))))))
+                          (list (append (list :role role :text text :message-id id)
+                                        (when (eq role 'user) (list :sent-at time)))))))))
        ((member kind '("tool_call" "tool_call_update"))
         (when-let* ((tool-id (map-elt update 'toolCallId)))
-          (let* ((tool (copy-tree (alist-get tool-id (agent-chat--session-tools session)
-                                              nil nil #'equal)))
+          (let* ((tool (agent-chat--merge-tool
+                        (alist-get tool-id (agent-chat--session-tools session) nil nil #'equal)
+                        update))
                  (entry (seq-find (lambda (item) (equal (plist-get item :tool-id) tool-id))
                                   (agent-chat--state-history state))))
-            (dolist (pair update) (setf (alist-get (car pair) tool) (cdr pair)))
             (setf (alist-get tool-id (agent-chat--session-tools session) nil nil #'equal) tool)
             (unless entry
               (setq entry (list :role 'tool :text "" :tool-id tool-id
                                 :tool-status nil :detail nil))
               (setf (agent-chat--state-history state)
                     (append (agent-chat--state-history state) (list entry))))
-            (setf (plist-get entry :text)
-                  (format "%s · %s" (or (map-elt tool 'title) "Tool")
-                          (or (map-elt tool 'status) "pending"))
-                  (plist-get entry :tool-status) (map-elt tool 'status)
-                  (plist-get entry :detail) (agent-chat--tool-detail tool)))))))))
+            (agent-chat--set-tool-entry entry (agent-chat--tool-event tool)))))))))
 
 (defun agent-chat--restore-method (session)
   "Return SESSION's supported restore method, preferring history loading."
-  (let ((capabilities (agent-chat--session-capabilities session)))
-    (cond
-     ((eq (map-elt capabilities 'loadSession) t) 'load)
-     ((map-contains-key (map-elt capabilities 'sessionCapabilities) 'resume)
-      'resume))))
+  (cond ((agent-chat--capability session 'load) 'load)
+        ((agent-chat--capability session 'resume) 'resume)))
 
 (defun agent-chat--load-session (session id &optional after-load)
   "Restore ACP session ID into SESSION, then optionally call AFTER-LOAD.
@@ -2404,17 +2660,18 @@ replaying earlier messages when loading is not advertised."
         (plist-put (plist-put (copy-sequence (agent-chat--session-startup session))
                               :action 'load) :id id))
   (unless after-load (agent-chat--display-session session))
-  (let ((method (agent-chat--restore-method session)))
+  (let ((method (agent-chat--restore-method session))
+        (reconnect (plist-get (agent-chat--session-startup session) :reconnect)))
     (if (not method)
         (agent-chat--connection-error session "Agent does not support session/load or session/resume")
       (setf (agent-chat--session-phase session) 'connecting
             (agent-chat--session-replaying session) (eq method 'load))
       (with-current-buffer (agent-chat--session-buffer session)
-        (setf (agent-chat--state-history agent-chat--state) nil
-              (agent-chat--session-tools session) nil)
-        (condition-case err
-            (agent-chat--archive-open session method id)
-          ((file-error json-error) (agent-chat--archive-issue session err))))
+        (unless reconnect
+          (setf (agent-chat--state-history agent-chat--state) nil))
+        (setf (agent-chat--session-tools session) nil)
+        (agent-chat--with-archive-warning session
+          (agent-chat--archive-open session method id)))
       (agent-chat--request
        session (funcall (if (eq method 'load)
                             #'acp-make-session-load-request
@@ -2425,6 +2682,11 @@ replaying earlier messages when loading is not advertised."
          (if (and (map-elt response 'sessionId)
                   (not (equal (map-elt response 'sessionId) id)))
              (agent-chat--connection-error session "Agent restored a different session")
+           ;; A replacement client queues updates until its ID is confirmed.
+           ;; Keep the old transcript on failure or a replay-free resume.
+           (when (and reconnect (eq method 'load))
+             (with-current-buffer (agent-chat--session-buffer session)
+               (setf (agent-chat--state-history agent-chat--state) nil)))
            (setf (agent-chat--session-id session) id
                  (agent-chat--session-model session) (map-elt response 'models)
                  (agent-chat--session-mode session) (map-elt response 'modes)
@@ -2434,49 +2696,68 @@ replaying earlier messages when loading is not advertised."
              (dolist (notification (nreverse pending))
                (agent-chat--notification session notification)))
            (when (eq method 'load)
-             (agent-chat--restore-image-origins session))
+             (agent-chat--with-archive-warning session
+               (agent-chat--restore-image-origins session))
+             (agent-chat--with-archive-warning session
+               (agent-chat--restore-prompt-times session)))
            (setf (agent-chat--session-replaying session) nil)
            (agent-chat--archive-flush session)
            (when (eq method 'resume)
              (with-current-buffer (agent-chat--session-buffer session)
                (agent-chat--append
                 agent-chat--state 'notice
-                "Session resumed · Earlier messages remain in the agent's context but are not replayed here")))
+                (if reconnect "Reconnected to the same session"
+                  "Session resumed · Earlier messages remain in the agent's context but are not replayed here"))))
            (if after-load (funcall after-load)
-             (setf (agent-chat--session-phase session) 'ready)
+             (agent-chat--session-ready session)
              (agent-chat--refresh-session session))))
        (lambda (err) (agent-chat--connection-error session err))
        agent-chat-connect-timeout))))
 
 (defun agent-chat--fork-supported-p (session)
   "Whether SESSION advertises forking and history loading."
-  (and session
-       (eq (map-elt (agent-chat--session-capabilities session) 'loadSession) t)
-       (map-contains-key (map-elt (agent-chat--session-capabilities session)
-                                 'sessionCapabilities) 'fork)))
+  (agent-chat--capability session 'fork))
+
+(defun agent-chat--capture-fork-settings (session)
+  "Capture portable settings from SESSION in dependency order.
+Permission modes and directory grants belong to the original workspace."
+  (cl-loop for category in '("model" "thought_level")
+           for option = (car (agent-chat--session-options session category))
+           for value = (map-elt option 'currentValue)
+           when (and (stringp value) (not (string-blank-p value)))
+           collect (cons category value)))
+
+(defun agent-chat--restore-fork-settings (session settings success failure)
+  "Apply SETTINGS to SESSION, calling SUCCESS or FAILURE before publishing it."
+  (if (null settings)
+      (funcall success)
+    (let* ((category (caar settings))
+           (value (cdar settings))
+           (option (car (agent-chat--session-options session category))))
+      (cl-labels
+          ((next ()
+             ;; A model change can replace both the effort choices and their IDs.
+             (if (equal value (map-elt (car (agent-chat--session-options session category))
+                                       'currentValue))
+                 (agent-chat--restore-fork-settings session (cdr settings) success failure)
+               (funcall failure (format "Agent did not restore %s" category)))))
+        (cond
+         ((not option) (funcall failure (format "Fork setting unavailable: %s" category)))
+         ((equal (map-elt option 'currentValue) value) (next))
+         (t (condition-case err
+                (agent-chat--set-option-value session (map-elt option 'id) value
+                                              #'next failure 'connecting)
+              (user-error (funcall failure (error-message-string err))))))))))
 
 (defun agent-chat--fork-settings (session settings)
   "Restore captured model/effort SETTINGS, then finish SESSION's fork."
-  (if (null settings)
-      (progn
-        (setf (agent-chat--session-phase session) 'ready)
-        (agent-chat--display-session session)
-        (agent-chat--refresh-session session))
-    (let* ((setting (car settings))
-           (option (car (agent-chat--selectable-options session (car setting) 'connecting))))
-      (cond
-       ((null option)
-        (agent-chat--connection-error session (format "Fork setting unavailable: %s" (car setting))))
-       ((equal (map-elt option 'currentValue) (cdr setting))
-        (agent-chat--fork-settings session (cdr settings)))
-       (t
-        (condition-case err
-            (agent-chat--set-option-value
-             session (map-elt option 'id) (cdr setting)
-             (lambda () (agent-chat--fork-settings session (cdr settings)))
-             (lambda (error-data) (agent-chat--connection-error session error-data))
-             'connecting)
-          (user-error (agent-chat--connection-error session (error-message-string err)))))))))
+  (agent-chat--restore-fork-settings
+   session settings
+   (lambda ()
+     (agent-chat--session-ready session)
+     (agent-chat--display-session session)
+     (agent-chat--refresh-session session))
+   (lambda (err) (agent-chat--connection-error session err))))
 
 (defun agent-chat--fork-session (session)
   "Fork SESSION's startup source using its newly initialized ACP client."
@@ -2577,9 +2858,7 @@ Otherwise accept a selection or a literal session ID."
   "Collect all of SESSION's project history, then offer it in one picker.
 CURSOR continues pagination; SESSIONS holds earlier pages.  INCLUDE-NEW
 adds New session and falls back to it if session/list is unsupported."
-  (if (not (map-contains-key (map-elt (agent-chat--session-capabilities session)
-                                    'sessionCapabilities)
-                            'list))
+  (if (not (agent-chat--capability session 'list))
       (cond (include-new (agent-chat--new-session session))
             ((agent-chat--restore-method session)
              (agent-chat--select-session session nil))
@@ -2600,15 +2879,43 @@ adds New session and falls back to it if session/list is unsupported."
          (agent-chat--select-session session sessions include-new)))
      agent-chat-connect-timeout)))
 
-(defun agent-chat--connect (session)
-  "Subscribe before initializing SESSION's ACP client."
+(defun agent-chat--load-startup-session (session)
+  "Restore the saved ID and any pending fork settings for SESSION."
+  (let ((startup (agent-chat--session-startup session)))
+    (agent-chat--load-session
+     session (plist-get startup :id)
+     (when (plist-get startup :forked-from)
+       (lambda () (agent-chat--fork-settings session (plist-get startup :settings)))))))
+
+(defun agent-chat--initialize-request (_session)
+  "Advertise the frontend's child-session support to every ACP peer."
+  (let ((request (acp-make-initialize-request
+                  :protocol-version 1
+                  :client-info '((name . "agent-chat") (version . "0.1.0")))))
+    ;; acp.el has no keyword for this optional capability yet.
+    (setf (alist-get 'subagents (alist-get 'clientCapabilities (alist-get :params request)))
+          (make-hash-table :test #'equal))
+    request))
+
+(defun agent-chat--subscribe (session)
+  "Subscribe to SESSION and stage early metadata during a workspace fork."
   (let ((client (agent-chat--session-client session))
         (buffer (agent-chat--session-buffer session)))
     (acp-subscribe-to-notifications
      :client client :buffer buffer
      :on-notification (lambda (event)
-                        (when (agent-chat--live-p session)
-                          (agent-chat--notification session event))))
+                        (cond ((agent-chat--live-p session)
+                               (agent-chat--notification session event))
+                              ((and (agent-chat--workspace-candidate-p session)
+                                    (agent-chat--session-id session)
+                                    (equal (map-nested-elt event '(params sessionId))
+                                           (agent-chat--session-id session))
+                                    (member (map-nested-elt event '(params update sessionUpdate))
+                                            '("available_commands_update" "session_info_update"
+                                              "current_mode_update" "config_option_update")))
+                               ;; Apply metadata in arrival order.  Replaying old
+                               ;; load updates after setting the model loses edits.
+                               (agent-chat--notification session event)))))
     (acp-subscribe-to-requests
      :client client :buffer buffer
      :on-request (lambda (request)
@@ -2617,19 +2924,20 @@ adds New session and falls back to it if session/list is unsupported."
     (acp-subscribe-to-errors
      :client client :buffer buffer
      :on-error (lambda (err)
-                 (agent-chat--process-diagnostic session err))))
+                 (agent-chat--process-diagnostic session err)))))
+
+(defun agent-chat--connect (session)
+  "Subscribe before initializing SESSION's ACP client."
+  (agent-chat--subscribe session)
   (agent-chat--request
-   session (acp-make-initialize-request
-            :protocol-version 1
-            :client-info '((name . "agent-chat") (version . "0.1.0")))
+   session (agent-chat--initialize-request session)
    (lambda (response)
      (if (not (equal (map-elt response 'protocolVersion) 1))
          (agent-chat--connection-error session "Unsupported ACP protocol version")
        (setf (agent-chat--session-capabilities session) (map-elt response 'agentCapabilities)
              (agent-chat--session-auth-methods session) (map-elt response 'authMethods))
        (let ((client (agent-chat--session-client session)))
-         (when (or (map-elt client :account-quota-reader)
-                   (eq (map-nested-elt response '(agentCapabilities _meta codexRateLimits)) t))
+         (when (agent-chat--capability session 'quota)
            (with-current-buffer (agent-chat--session-buffer session)
              (agent-chat-quota--start client))))
        (let ((startup (agent-chat--session-startup session)))
@@ -2639,10 +2947,7 @@ adds New session and falls back to it if session/list is unsupported."
                 (agent-chat--list-history session nil t)
               (agent-chat--new-session session)))
            ('browse (agent-chat--list-history session))
-           ('load (agent-chat--load-session
-                   session (plist-get startup :id)
-                   (when (plist-get startup :forked-from)
-                     (lambda () (agent-chat--fork-settings session (plist-get startup :settings))))))
+           ('load (agent-chat--load-startup-session session))
            ('fork (agent-chat--fork-session session))
            (_ (agent-chat--new-session session))))))
    nil agent-chat-connect-timeout))
@@ -2681,19 +2986,183 @@ With INLINE-IMAGES, retain valid image data in a previewable attachment."
                     (agent-chat--content-text content)))))
            (append (map-elt tool 'content) nil)))) "\n"))
 
+(defun agent-chat--open-tool-p (tool)
+  "Whether TOOL may still receive a final status."
+  (member (map-elt tool 'status) '(nil "pending" "in_progress")))
+
+(defun agent-chat--remember-open-tools (session)
+  "Keep the original row and fields of SESSION's unfinished tools."
+  (let ((token (agent-chat--state-token agent-chat--state)))
+    (dolist (pair (agent-chat--session-tools session))
+      (when-let* ((id (car pair))
+                  ((agent-chat--open-tool-p (cdr pair)))
+                  (entry (seq-find (lambda (row)
+                                     (and (eq token (plist-get row :turn))
+                                          (equal id (plist-get row :tool-id))))
+                                   (agent-chat--state-history agent-chat--state))))
+        (setf (alist-get id (agent-chat--activity-pending-tools
+                             (agent-chat--activity-for session)) nil nil #'equal)
+              (cons entry (cdr pair)))))))
+
+(defun agent-chat--merge-tool (previous update)
+  "Merge partial UPDATE into PREVIOUS without mutating archived events."
+  (let ((tool (copy-tree previous)))
+    (dolist (pair update) (setf (alist-get (car pair) tool) (cdr pair)))
+    tool))
+
+(defun agent-chat--tool-event (tool)
+  "Return a display event for merged TOOL."
+  (let ((status (map-elt tool 'status)))
+    (when (and (equal status "failed") (eq t (map-nested-elt tool '(_meta codexCancelled))))
+      (setq status "cancelled"))
+    (list :type 'tool :id (map-elt tool 'toolCallId)
+          :text (format "%s · %s" (or (map-elt tool 'title) "Tool")
+                        (or status "pending"))
+          :status status :detail (agent-chat--tool-detail tool))))
+
 (defun agent-chat--tool-update (session update)
-  "Merge a partial tool UPDATE into SESSION, retaining omitted fields."
-  (when-let* ((id (map-elt update 'toolCallId)))
-    (let ((tool (copy-tree (alist-get id (agent-chat--session-tools session)
-                                    nil nil #'equal))))
-      (dolist (pair update) (setf (alist-get (car pair) tool) (cdr pair)))
-      (setf (alist-get id (agent-chat--session-tools session) nil nil #'equal) tool)
-      (when-let* ((emit (agent-chat--session-emit session)))
-        (funcall emit (list :type 'tool :id id
-                            :text (format "%s · %s" (or (map-elt tool 'title) "Tool")
-                                          (or (map-elt tool 'status) "pending"))
-                            :status (map-elt tool 'status)
-                            :detail (agent-chat--tool-detail tool)))))))
+  "Route UPDATE to its original tool, even after SESSION starts another turn."
+  (when-let* ((id (map-elt update 'toolCallId))
+              (activity (agent-chat--activity-for session)))
+    (let* ((pending (assoc id (agent-chat--activity-pending-tools activity)))
+           (emit (agent-chat--session-emit session)))
+      (cond
+       ((and pending (equal (map-elt update 'sessionUpdate) "tool_call_update"))
+        (pcase-let* ((`(,_ ,entry . ,previous) pending)
+                     (tool (agent-chat--merge-tool previous update)))
+          (agent-chat--set-tool-entry entry (agent-chat--tool-event tool))
+          (if (agent-chat--open-tool-p tool)
+              (setcdr pending (cons entry tool))
+            (setf (agent-chat--activity-pending-tools activity)
+                  (delq pending (agent-chat--activity-pending-tools activity)))
+            (unless emit (agent-chat--archive-flush session)))
+          (agent-chat--refresh-session session)))
+       ((and emit (not (agent-chat--session-cancelling session)))
+        ;; An explicit new tool_call can reuse an ID from an older prompt.
+        (when pending
+          (setf (agent-chat--activity-pending-tools activity)
+                (delq pending (agent-chat--activity-pending-tools activity))))
+        (let ((tool (agent-chat--merge-tool
+                     (alist-get id (agent-chat--session-tools session) nil nil #'equal) update)))
+          (setf (alist-get id (agent-chat--session-tools session) nil nil #'equal) tool)
+          (funcall emit (agent-chat--tool-event tool))))))))
+
+(cl-defstruct (agent-chat--child (:constructor agent-chat--child-create))
+  parent title entry replay (phase "unknown") (state (agent-chat--state-create)))
+
+(defun agent-chat--child-status (session parent update)
+  "Create or refresh one child row announced by PARENT in SESSION from UPDATE."
+  (let* ((activity (agent-chat--activity-for session))
+         (id (map-elt update 'sessionId))
+         (child (cdr (assoc id (agent-chat--activity-children activity))))
+         (title (map-elt update 'title))
+         (status (map-nested-elt update '(state state)))
+         (job-status (map-nested-elt update '(_meta jobStatus)))
+         (stop (map-nested-elt update '(state stopReason))))
+    (when (and (stringp id) (not (string-empty-p id))
+               (not (equal id (agent-chat--session-id session)))
+               (not (equal id parent))
+               (or (not child) (equal parent (agent-chat--child-parent child))))
+      (unless child
+        (let ((entry (list :role 'subagent :text "" :detail "" :session-id id)))
+          (setq child (agent-chat--child-create
+                       :parent parent :entry entry :title id
+                       :replay (agent-chat--session-create :buffer (current-buffer) :id id)))
+          (push (cons id child) (agent-chat--activity-children activity))
+          (setf (agent-chat--state-history agent-chat--state)
+                (append (agent-chat--state-history agent-chat--state) (list entry)))))
+      (when (and (stringp title) (not (string-blank-p title)))
+        (setf (agent-chat--child-title child) (agent-chat--session-title-label title)))
+      (when (member status '("running" "idle" "unknown"))
+        (setf (agent-chat--child-phase child)
+              (if (equal stop "cancelled") "cancelled" status)))
+      ;; A running announcement can precede the cancellable turn.  Give
+      ;; each uninterrupted interval its own identity for minibuffer choices.
+      (let ((entry (agent-chat--child-entry child))
+            (cancel (map-elt (map-elt update 'capabilities) 'cancel :absent)))
+        (when (or (map-contains-key update 'capabilities)
+                  (not (equal (agent-chat--child-phase child) "running")))
+          ;; Keep the same plist in the history and the child, including
+          ;; entries created before this package was reloaded.
+          (unless (plist-member entry :cancel-token)
+            (nconc entry (list :cancel-token nil)))
+          (setf (plist-get entry :cancel-token)
+                (and (equal (agent-chat--child-phase child) "running")
+                     (or (listp cancel) (hash-table-p cancel))
+                     (or (plist-get entry :cancel-token) (make-symbol "child-turn"))))))
+      ;; Job outcomes refine the displayed status only.  The ACP turn and
+      ;; its cancellation capability remain authoritative for task control.
+      (let ((phase (agent-chat--child-phase child)))
+        (setf (plist-get (agent-chat--child-entry child) :text)
+              (format "Subagent [%s] %s"
+                      (cond ((and (equal phase "idle")
+                                  (member job-status '("completed" "failed" "closed" "cancelled")))
+                             job-status)
+                            ((and (equal phase "running") (member job-status '("queued" "waiting")))
+                             job-status)
+                            (t phase))
+                      (agent-chat--child-title child))))
+      (when (equal stop "cancelled")
+        (agent-chat--child-content child))
+      (when-let* ((summary (map-nested-elt update '(_meta jobSummary)))
+                  ((stringp summary)))
+        (setf (plist-get (agent-chat--child-entry child) :detail) summary))
+      child)))
+
+(defun agent-chat--child-content (child &optional update)
+  "Refresh CHILD's detail, merging UPDATE into its own history if present.
+Reuse the replay reducer so no prompt token or parent tool IDs are involved."
+  (let ((agent-chat--state (agent-chat--child-state child))
+        (replay (agent-chat--child-replay child)))
+    (when update (agent-chat--replay-update replay update))
+    ;; Codex can interrupt a turn without sending final tool events.
+    ;; Only change the display rows.  A late result still replaces the label.
+    (when (equal (agent-chat--child-phase child) "cancelled")
+      (dolist (row (agent-chat--state-history agent-chat--state))
+        (when-let* ((id (plist-get row :tool-id))
+                    (tool (alist-get id (agent-chat--session-tools replay) nil nil #'equal))
+                    ((agent-chat--open-tool-p tool)))
+          (setf (plist-get row :text)
+                (format "%s (turn interrupted)" (or (map-elt tool 'title) "Tool"))))))
+    (setf (plist-get (agent-chat--child-entry child) :detail)
+          (mapconcat
+           (lambda (row)
+             (let ((text (plist-get row :text)) (detail (plist-get row :detail)))
+               (pcase (plist-get row :role)
+                 ('user (concat "Task  " text))
+                 ('reasoning (concat "Reasoning  " text))
+                 ('tool (concat text (when (and detail (not (string-empty-p detail)))
+                                       (concat "\n" detail))))
+                 (_ text))))
+           (agent-chat--state-history agent-chat--state) "\n\n"))))
+
+(defun agent-chat--child-notification (session source update)
+  "Route UPDATE from SOURCE only within SESSION's announced child tree."
+  (let* ((kind (map-elt update 'sessionUpdate))
+         (activity (gethash session agent-chat--activities))
+         (children (and activity (agent-chat--activity-children activity)))
+         (child (cdr (assoc source children))))
+    (when (and (stringp source) (or child (equal source (agent-chat--session-id session)))
+               (agent-chat--live-p session))
+      (with-current-buffer (agent-chat--session-buffer session)
+        (when (cond
+               ((equal kind "subagent_update")
+                (agent-chat--child-status session source update))
+               ((equal kind "session_message")
+                (when-let* ((target (cdr (assoc (map-elt update 'recipientSessionId) children)))
+                            ((equal (agent-chat--child-parent target) source))
+                            ((equal (map-elt update 'senderSessionId) source)))
+                  (agent-chat--child-content
+                   target `((sessionUpdate . "user_message_chunk")
+                            (messageId . ,(map-elt update 'messageId))
+                            (content (type . "text")
+                                     (text . ,(mapconcat #'agent-chat--content-text
+                                                         (map-elt update 'content) "\n")))))))
+               ((and child (member kind '("agent_message_chunk" "agent_thought_chunk"
+                                          "tool_call" "tool_call_update")))
+                (agent-chat--child-content child update)))
+          (unless (agent-chat--session-replaying session)
+            (agent-chat--refresh-session session)))))))
 
 (defun agent-chat--notification (session notification)
   "Reduce NOTIFICATION for SESSION; ignore other sessions' updates."
@@ -2712,14 +3181,18 @@ With INLINE-IMAGES, retain valid image data in a previewable attachment."
        ((and (not (agent-chat--session-id session))
              (eq (agent-chat--session-phase session) 'connecting))
         (push notification (agent-chat--session-pending-updates session)))
-       ((equal id (agent-chat--session-id session))
+       ((or (member kind '("subagent_update" "session_message"))
+            (not (equal id (agent-chat--session-id session))))
+        (agent-chat--child-notification session id update))
+       (t
         (let ((archive (agent-chat--session-archive session)))
           (when (and archive
                      (or (not (agent-chat--session-replaying session))
                          (agent-chat-archive-replay archive))
                      (member kind '("user_message_chunk" "agent_message_chunk" "agent_thought_chunk"
                                     "tool_call" "tool_call_update" "plan")))
-            (agent-chat-archive-record archive "session/update" update)))
+            (agent-chat--with-archive-warning session
+              (agent-chat-archive-record archive "session/update" update))))
         (when (agent-chat--session-replaying session)
           (agent-chat--replay-update session update))
         (pcase kind
@@ -2729,7 +3202,7 @@ With INLINE-IMAGES, retain valid image data in a previewable attachment."
                                  :message-id (map-elt update 'messageId)
                                  :text (agent-chat--content-text (map-elt update 'content))))))
           ((or "tool_call" "tool_call_update")
-           (when (and emit (not (agent-chat--session-cancelling session)))
+           (when (and (agent-chat--live-p session) (not (agent-chat--session-replaying session)))
              (agent-chat--tool-update session update)))
           ("available_commands_update"
            (setf (agent-chat--session-commands session) (map-elt update 'availableCommands)))
@@ -2798,8 +3271,9 @@ With INLINE-IMAGES, retain valid image data in a previewable attachment."
              :client client :response (acp-make-session-request-permission-response
                                        :request-id id :cancelled t))
           (unless (assoc id (agent-chat--session-permissions session))
-            (agent-chat-archive-record (agent-chat--session-archive session)
-                                       "permission requested" (map-elt request 'params))
+            (agent-chat--with-archive-warning session
+              (agent-chat-archive-record (agent-chat--session-archive session)
+                                         "permission requested" (map-elt request 'params)))
             (setf (agent-chat--session-permissions session)
                   (append (agent-chat--session-permissions session) (list (cons id request))))
             (agent-chat--tool-update session (map-nested-elt request '(params toolCall)))
@@ -2834,8 +3308,9 @@ Only a still-pending request and an exact agent-supplied option are accepted."
        (signal (car err) (cdr err))))
     (agent-chat--permission-auto-forget session request)
     (when (agent-chat--live-p session)
-      (agent-chat-archive-record (agent-chat--session-archive session) "permission decided"
-                                 `((requestId . ,id) (optionId . ,(or option-id "cancelled"))))
+      (agent-chat--with-archive-warning session
+        (agent-chat-archive-record (agent-chat--session-archive session) "permission decided"
+                                   `((requestId . ,id) (optionId . ,(or option-id "cancelled")))))
       (agent-chat--permission-entry session request (or option-id "cancelled")))))
 
 (defun agent-chat--finish-turn (session event &optional disconnected codex-turn-id)
@@ -2845,15 +3320,16 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
   (when (and (agent-chat--live-p session) (agent-chat--session-busy session))
     (with-current-buffer (agent-chat--session-buffer session)
       (if-let* (((not disconnected))
-                ((eq (agent-chat--session-agent session) 'agy))
-                (steering (agent-chat--queue-steering-p)))
-          ;; Antigravity can answer the original session/prompt while the newer
-          ;; request still owns streamed output and the turn's final stop reason.
-          (setf (plist-get steering :initial-end) event)
+                (steering (plist-get agent-chat--agy-steer-entry :steering)))
+          ;; Join both session/prompt replies before releasing the next prompt.
+          (if-let* ((finish (plist-get steering :finish)))
+              (funcall finish event)
+            (setf (plist-get steering :initial-end) event))
         (let ((emit (agent-chat--session-emit session))
               (normal (and (eq (plist-get event :type) 'done)
                            (equal (plist-get event :stop-reason) "end_turn")
                            (not (agent-chat--session-cancelling session)))))
+          (when normal (agent-chat--remember-open-tools session))
           ;; Close the turn before answering approvals: in-process clients may
           ;; invoke completion again synchronously from their response handler.
           (setf (agent-chat--session-busy session) nil
@@ -2865,10 +3341,12 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
                  "Turn stopped")))
           (dolist (entry (copy-sequence (agent-chat--session-permissions session)))
             (ignore-errors (agent-chat--respond session (car entry))))
-          (agent-chat--record-image-origins session)
-          (agent-chat-archive-record (agent-chat--session-archive session) "turn ended"
-                                     `((status . ,(symbol-name (plist-get event :type)))
-                                       (reason . ,(or (plist-get event :stop-reason) ""))))
+          (agent-chat--with-archive-warning session
+            (agent-chat--record-image-origins session))
+          (agent-chat--with-archive-warning session
+            (agent-chat-archive-record (agent-chat--session-archive session) "turn ended"
+                                       `((status . ,(symbol-name (plist-get event :type)))
+                                         (reason . ,(or (plist-get event :stop-reason) "")))))
           (when emit (funcall emit event))
           (agent-chat--queue-changed)
           (when normal
@@ -2899,17 +3377,23 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
                    (agent-chat--workspace-key (agent-chat--session-cwd session)))
       (user-error "Queued prompt belongs to a different workspace")))
   (agent-chat--check-images (plist-get request :prompt) session)
-  (let* ((archive (agent-chat--session-archive session))
-         (handoff (and archive (not (agent-chat-archive-delivered archive))
-                       (agent-chat-archive-parent archive)))
-         (blocks (agent-chat--prompt-content (plist-get request :prompt))))
+  (let* ((prompt (plist-get request :prompt))
+         (control (or (plist-get request :control)
+                      (and (stringp prompt)
+                           (string-match-p (rx bos (* space) "/rename" (or space eos)) prompt)
+                           (seq-some (lambda (cmd) (equal (map-elt cmd 'name) "rename"))
+                                     (agent-chat--session-commands session)))))
+         (archive (unless control (agent-chat--session-archive session)))
+         (handoff (agent-chat-archive-undelivered-handoff archive))
+         (blocks (agent-chat--prompt-content prompt)))
     (when handoff
       (agent-chat-archive-check-handoff handoff (agent-chat--session-cwd session)))
     (agent-chat-prompt-suggestions--clear)
     (setf (agent-chat--session-busy session) t
           (agent-chat--session-tools session) nil
           (agent-chat--session-emit session) emit)
-    (agent-chat-archive-record archive "user prompt" (vconcat blocks))
+    (agent-chat--with-archive-warning session
+      (agent-chat-archive-record archive "user prompt" (vconcat blocks)))
     (agent-chat--request
      session (acp-make-session-prompt-request
               :session-id (agent-chat--session-id session)
@@ -2925,14 +3409,14 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
                         blocks))
      (lambda (response)
        (when (and handoff (equal (map-elt response 'stopReason) "end_turn"))
-         (condition-case err
-             (agent-chat-archive-mark-delivered archive)
-           ((file-error json-error) (agent-chat--archive-issue session err))))
+         (agent-chat--with-archive-warning session
+           (agent-chat-archive-mark-delivered archive)))
        (agent-chat--finish-turn
         session (list :type 'done :stop-reason (map-elt response 'stopReason))
         nil
-        (when (and agent-chat-prompt-suggestions (eq (agent-chat--session-agent session) 'codex))
-          (map-nested-elt response '(_meta codexTurnId)))))
+        (when (and agent-chat-prompt-suggestions (not control))
+          (or (map-nested-elt response '(_meta turnId))
+              (map-nested-elt response '(_meta codexTurnId))))))
      (lambda (err)
        (agent-chat--finish-turn
         session (list :type 'error :text (agent-chat--error-text err))))))
@@ -2944,6 +3428,7 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
     (agent-chat--permission-clear-bypass session)
     (when (agent-chat--live-p session)
       (with-current-buffer (agent-chat--session-buffer session)
+        (agent-chat--drop-workspace-candidate)
         (agent-chat-prompt-suggestions--clear)
         (agent-chat--archive-flush session)
         (agent-chat-quota--stop)
@@ -2952,16 +3437,19 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
         (agent-chat--queue-pause "Disconnected")
         (dolist (entry agent-chat--queue)
           (when-let* ((steering (plist-get entry :steering)))
-            ;; A Steer started before a reload may still be in the FIFO.
-            (when (eq (agent-chat--session-agent session) 'agy)
-              (setf (agent-chat--state-history agent-chat--state)
-                    (delq (plist-get steering :message)
-                          (agent-chat--state-history agent-chat--state))))
+            (setf (agent-chat--state-history agent-chat--state)
+                  (delq (plist-get steering :message)
+                        (agent-chat--state-history agent-chat--state)))
             (setf (plist-get entry :steering) nil)))
         (when (buffer-live-p agent-chat--queue-view)
           (with-current-buffer agent-chat--queue-view (agent-chat--queue-refresh)))))
     (setf (agent-chat--session-stopped session) t
           (agent-chat--session-phase session) 'disconnected)
+    (when-let* ((activity (gethash session agent-chat--activities)))
+      (remhash session agent-chat--activities)
+      (when-let* ((watch (agent-chat--activity-watching activity)))
+        (funcall (if (eq watch t) #'codex-acp-watch-background watch)
+                 (agent-chat--session-client session) nil)))
     (agent-chat--permission-auto-forget session)
     (dolist (entry (copy-sequence (agent-chat--session-permissions session)))
       (ignore-errors (agent-chat--respond session (car entry))))
@@ -3042,6 +3530,26 @@ With BACKEND-ONLY, show the agent's mode independently of frontend bypass."
               (run-at-time 0.12 0.12 #'agent-chat--spinner-tick (current-buffer))))
     (agent-chat--stop-spinner)))
 
+(defun agent-chat--background-label (session)
+  "Describe SESSION's background work without changing foreground readiness."
+  (let ((tasks (agent-chat--background-tasks session)))
+    (cond
+     ((eq tasks 'unknown)
+      (propertize "  BG ?" 'face 'shadow 'help-echo "Background status unavailable"))
+     ((and (vectorp tasks) (> (length tasks) 0))
+      (propertize
+       (format "  BG %d" (length tasks)) 'face 'font-lock-function-name-face
+       'help-echo
+       (mapconcat
+        (lambda (task)
+          (if (equal (map-elt task 'type) "subagent")
+              (let* ((id (map-elt task 'sessionId))
+                     (children (agent-chat--activity-children (agent-chat--activity-for session)))
+                     (child (cdr (assoc id children))))
+                (format "Subagent %s" (if child (agent-chat--child-title child) id)))
+            (format "Terminal %s" (map-elt task 'command))))
+        tasks "\n"))))))
+
 (defun agent-chat--conversation-status (&optional text-only omit-queue)
   "Return this conversation's styled status.
 With TEXT-ONLY, omit its icon.  OMIT-QUEUE keeps the top header focused on
@@ -3068,6 +3576,7 @@ execution; the draft header displays the pending queue."
              ('cancelled (label "■" "Interrupted" '(warning bold)))
              ('failed (label "!" "Failed" 'agent-chat-error))
              (_ (label "○" "Ready" '(success bold)))))))
+     (agent-chat--background-label agent-chat--session)
      (when (and (not omit-queue) agent-chat--queue)
        (propertize
         (format " · Queue %d%s" (length agent-chat--queue)
@@ -3100,7 +3609,12 @@ execution; the draft header displays the pending queue."
                        'currentValue)))
          (status (agent-chat--conversation-status nil t))
          (width (max 1 (window-body-width)))
-         (status (if (< width 28) (truncate-string-to-width status 1) status))
+         (status (if (< width 28)
+                     (truncate-string-to-width
+                      (concat (truncate-string-to-width status 1)
+                              (agent-chat--background-label session))
+                      (max 1 (- width 4)))
+                   status))
          (left (string-join
                 (delq nil
                       (list agent-chat--label
@@ -3242,8 +3756,7 @@ With DRAFT, display attachments as links."
   (let ((content (agent-chat--prompt-content prompt)))
     (when (and session
                (seq-some (lambda (item) (equal (map-elt item 'type) "image")) content)
-               (not (eq (map-nested-elt (agent-chat--session-capabilities session)
-                                       '(promptCapabilities image)) t)))
+               (not (agent-chat--capability session 'image)))
       (user-error "This agent has not advertised image input support"))))
 
 (defvar agent-chat--image-paste-count 1)
@@ -3507,6 +4020,7 @@ Use C-+ or C-= to enlarge and C-- to shrink."
 (defun agent-chat--install-conversation-bindings (map)
   "Install shared conversation commands in MAP."
   (dolist (binding '(("C-c C-c" . agent-chat-interrupt)
+                     ("C-c C-k" . agent-chat-stop-task)
                      ("C-c C-y" . agent-chat-paste-image)
                      ("C-c C-v" . agent-chat-preview-image)
                      ("C-c ?" . agent-chat-help)
@@ -3707,6 +4221,7 @@ change; streamed updates with unchanged fonts retain their measurement cache."
   (list (max 20 (ebox-viewport-window-width window))
         (max 2 (- (agent-chat--window-columns window) 2))
         (copy-tree face-remapping-alist)
+        (copy-sequence agent-chat-prompt-time-format)
         agent-chat-process-groups-expand-by-default
         agent-chat-render-math
         (and agent-chat-render-math (agent-chat--math-settings))
@@ -3718,8 +4233,8 @@ change; streamed updates with unchanged fonts retain their measurement cache."
         default-directory
         (face-foreground 'default (window-frame window) t)
         (agent-chat--measurement-font-key window)
-        ;; Invalidate cached Ebox row lists when reloading the frontend.
-        'native-text))
+        ;; Invalidate earlier cache formats when reloading the frontend.
+        'native-blocks))
 
 (defun agent-chat--native-history-lines (rendered)
   "Remove Ebox's trailing pixel fill from RENDERED before native display.
@@ -3739,8 +4254,71 @@ viewport filler lets Emacs wrap it again after a font or window size change."
        line))
    (split-string rendered "\n" nil)))
 
+(defun agent-chat--prompt-row-end (line start prefix width buffer)
+  "Fit LINE from START with PREFIX into WIDTH pixels using BUFFER's fonts.
+Measure actual display strings, including tabs and image attachments."
+  (let* ((low start)
+         (high (min (length line) (+ start width)))
+         (mid high))
+    (while (< low high)
+      (if (<= (string-pixel-width (concat prefix (substring line start mid)) buffer) width)
+          (setq low mid)
+        (setq high (1- mid)))
+      (setq mid (/ (+ low high 1) 2)))
+    (if (= low (length line)) low
+      (let ((space (cl-position ?\s line :from-end t :start start :end low)))
+        (if (and space (> space (+ start 1))
+                 (not (string-blank-p (substring line start space))))
+            (1+ space)
+          (max (1+ start) low))))))
+
+(defun agent-chat--wrap-prompt (text width suffix buffer)
+  "Wrap TEXT within WIDTH pixels in BUFFER, adding SUFFIX to its first row.
+Only inserted line breaks and the time column are copy decorations."
+  (let ((hard (propertize "\n" 'face 'agent-chat-user))
+        (soft (propertize "\n" 'face 'agent-chat-user 'agent-chat-copy-decoration t))
+        rows)
+    (dolist (line (split-string text "\n" nil))
+      (when rows (push hard rows))
+      (let ((start 0))
+        (while (< start (length line))
+          (let* ((prefix (get-text-property start (if (zerop start) 'line-prefix 'wrap-prefix) line))
+                 (end (agent-chat--prompt-row-end line start prefix width buffer))
+                 (row (substring line start end)))
+            (when (> start 0)
+              (push soft rows)
+              (put-text-property 0 (length row) 'line-prefix prefix row))
+            (push row rows)
+            (when suffix (push suffix rows) (setq suffix nil))
+            (setq start end)))))
+    (apply #'concat (nreverse rows))))
+
+(defun agent-chat--timed-prompt (text time window)
+  "Reserve a right column for TIME throughout prompt TEXT in WINDOW."
+  (let* ((unit (window-font-width window))
+         (buffer (window-buffer window))
+         (width (window-body-width window t)))
+    (or (cl-loop for format in (ensure-list agent-chat-prompt-time-format)
+                 for stamp = (propertize (format-time-string format time)
+                                         'face '((:weight normal) shadow agent-chat-user)
+                                         'agent-chat-copy-decoration t)
+                 unless (or (string-blank-p stamp) (string-match-p "[\t\r\n]" stamp))
+                 thereis
+                 (let* ((offset (+ unit (string-pixel-width stamp buffer)))
+                        (body (- width offset (* 2 unit))))
+                   ;; Two columns for the prompt prefix and 24 for its text.
+                   (when (>= body (* 26 unit))
+                     (agent-chat--wrap-prompt
+                      text body
+                      (concat (propertize " " 'face 'agent-chat-user
+                                          'agent-chat-copy-decoration t
+                                          'display `(space :align-to (- right (,offset))))
+                              stamp)
+                      buffer))))
+        text)))
+
 (defun agent-chat--format-history-block (entries index group)
-  "Format ENTRIES starting at INDEX and leave wrapping to the history window."
+  "Format ENTRIES starting at INDEX, grouping activity when GROUP is set."
   (let* ((agent-chat--preview-block-index index)
          (formatted (if group (agent-chat--format-process-group entries index)
                       (agent-chat--format-entry (car entries) index nil)))
@@ -3749,9 +4327,6 @@ viewport filler lets Emacs wrap it again after a font or window size change."
          (newline (if (< end (length formatted)) (substring formatted end (1+ end))
                     (copy-sequence "\n"))))
     (agent-chat--display-png-attachments text)
-    (unless group
-      (put-text-property 0 end 'agent-chat-source-entry index text)
-      (put-text-property 0 1 'agent-chat-source-entry index newline))
     (when (> end 0)
       (put-text-property 0 1 'agent-chat-block-start index text)
       (dolist (property '(agent-chat-copy-decoration agent-chat-fold-entry line-height))
@@ -3760,6 +4335,14 @@ viewport filler lets Emacs wrap it again after a font or window size change."
       (let ((face (get-text-property (1- end) 'face text)))
         (when (memq 'agent-chat-user (ensure-list face))
           (put-text-property 0 1 'face 'agent-chat-user newline))))
+    (unless group
+      (when-let* ((agent-chat-prompt-time-format)
+                  ((eq (plist-get (car entries) :role) 'user))
+                  (time (plist-get (car entries) :sent-at))
+                  ((window-live-p agent-chat--math-window)))
+        (setq text (agent-chat--timed-prompt text time agent-chat--math-window)))
+      (put-text-property 0 (length text) 'agent-chat-source-entry index text)
+      (put-text-property 0 1 'agent-chat-source-entry index newline))
     (concat text newline)))
 
 (defun agent-chat--archived-message-text (content cwd)
@@ -3792,6 +4375,7 @@ viewport filler lets Emacs wrap it again after a font or window size change."
              (setf (agent-chat--state-history agent-chat--state)
                    (append (agent-chat--state-history agent-chat--state)
                            (list (list :role 'user
+                                       :sent-at (agent-chat--archived-prompt-time event)
                                        :text (if (stringp content) content
                                                (mapconcat (lambda (block)
                                                             (agent-chat--archived-message-text block cwd))
@@ -3805,7 +4389,8 @@ viewport filler lets Emacs wrap it again after a font or window size change."
                           (map-nested-elt update '(content dataFile)))
                      (setf (agent-chat--state-history agent-chat--state)
                            (append (agent-chat--state-history agent-chat--state)
-                                   (list (list :role 'user :text
+                                   (list (list :role 'user :sent-at (agent-chat--update-prompt-time update)
+                                               :text
                                                (agent-chat--archived-message-text
                                                 (map-elt update 'content) cwd)))))
                    (agent-chat--replay-update replay update))))))
@@ -3820,7 +4405,11 @@ viewport filler lets Emacs wrap it again after a font or window size change."
          (archive (and session (agent-chat--session-archive session)))
          (manifest (and archive (agent-chat-archive-parent archive))))
     (if (not manifest)
-        (and agent-chat--state (agent-chat--state-history agent-chat--state))
+        ;; Keep an already displayed handoff across a live workspace move.
+        ;; The receiving archive never acquires a foreign parent reference.
+        (append (and archive (eq archive (car agent-chat--handoff-view))
+                     (cdr agent-chat--handoff-view))
+                (and agent-chat--state (agent-chat--state-history agent-chat--state)))
       (let* ((cwd (agent-chat--session-cwd session)) (key (cons manifest cwd)))
         (unless (equal key (car agent-chat--handoff-view))
           (setq agent-chat--handoff-view
@@ -3840,8 +4429,8 @@ viewport filler lets Emacs wrap it again after a font or window size change."
         (append (cdr agent-chat--handoff-view)
                 (and agent-chat--state (agent-chat--state-history agent-chat--state)))))))
 
-(defun agent-chat--history-text (window)
-  "Render history for WINDOW, reusing unchanged message blocks.
+(defun agent-chat--history-layout (window)
+  "Return WINDOW's layout key and vector of blocks, reusing unchanged blocks.
 An ACP delta changes only its message or process group.  Completed messages
 retain their parsed markup, native code faces and table layout."
   (let* ((key (agent-chat--history-key window))
@@ -3883,18 +4472,40 @@ retain their parsed markup, native code faces and table layout."
                                (cons (copy-tree input)
                                      (agent-chat--format-history-block block start group)))))
                 (puthash start result cache)
+                (when parts (push "\n" parts))
                 (push (cdr result) parts)))))
+        (unless has-history
+          (push (propertize "Send a prompt below to begin.\n"
+                            'face 'agent-chat-muted) parts))
         (setq agent-chat--render-block-cache (cons key cache)
-              agent-chat--render-cache
-              (cons key (cond
-                         (parts (string-join (nreverse parts) "\n"))
-                         ((not has-history)
-                          (propertize "Send a prompt below to begin.\n"
-                                      'face 'agent-chat-muted))
-                         (t ""))))))
-    (cdr agent-chat--render-cache)))
+              agent-chat--render-cache (cons key (vconcat (nreverse parts))))))
+    agent-chat--render-cache))
 
+(defun agent-chat--history-text (window)
+  "Return a complete history snapshot for WINDOW."
+  (mapconcat #'identity (cdr (agent-chat--history-layout window)) ""))
 
+(defun agent-chat--history-change (key)
+  "Return (BEG END TEXT) to bring the displayed history up to KEY, or nil.
+Compare against the last applied render, even after deferred updates.
+Keep separators as separate parts so appends and removals need no special
+handling.  Check text properties too, since controls can change in place."
+  (let* ((old (when (equal (car key) (car agent-chat--history-render-key))
+                (cdr agent-chat--history-render-key)))
+         (new (cdr key))
+         (first 0) (from (length old)) (to (length new))
+         (beg (point-min)) (end (point-max)))
+    (while (and (< first from) (< first to)
+                (equal-including-properties (aref old first) (aref new first)))
+      (cl-incf beg (length (aref old first)))
+      (cl-incf first))
+    (while (and (< first from) (< first to)
+                (equal-including-properties (aref old (1- from)) (aref new (1- to))))
+      (cl-decf from)
+      (cl-decf to)
+      (cl-decf end (length (aref old from))))
+    (unless (and (= beg end) (= first to))
+      (list beg end (mapconcat #'identity (substring new first to) "")))))
 
 (defvar agent-chat--queue-control-map
   (let ((map (make-sparse-keymap)))
@@ -4109,57 +4720,66 @@ retain their parsed markup, native code faces and table layout."
                  (not (equal face-remapping-alist agent-chat--history-face-remapping))))
     (with-current-buffer agent-chat--owner (agent-chat--redraw))))
 
+(defun agent-chat--replace-history (beg end rendered)
+  "Update history from BEG to END with RENDERED, preserving reading positions."
+  (let* ((text (agent-chat--reading-text rendered))
+         (after (+ beg (length text)))
+         (inhibit-read-only t)
+         (agent-chat--drawing t))
+    (cl-labels
+        ((remember (pos)
+           ;; Outside the edit, exact offsets beat searching for repeated text.
+           (cond ((<= pos beg) pos)
+                 ((>= pos end) (+ pos (- after end)))
+                 (t (save-excursion
+                      (save-restriction
+                        (narrow-to-region beg end)
+                        (agent-chat--reading-anchor pos))))))
+         (restore (anchor)
+           (if (integerp anchor) anchor
+             (save-excursion
+               (save-restriction
+                 (narrow-to-region beg after)
+                 (agent-chat--reading-anchor-position anchor))))))
+      (let ((at (remember (point)))
+            (views (mapcar (lambda (win)
+                             (if agent-chat--history-follow (list win nil nil)
+                               (list win (remember (window-point win))
+                                     (remember (window-start win)))))
+                           (get-buffer-window-list (current-buffer) nil t))))
+        (replace-region-contents beg end (lambda () text) 0.05)
+        ;; The diff preserves old properties on matching characters.  Restore
+        ;; the new controls and faces only inside the changed blocks.
+        (let ((pos 0) next)
+          (while (< pos (length text))
+            (setq next (next-property-change pos text (length text)))
+            (set-text-properties (+ beg pos) (+ beg next) (text-properties-at pos text))
+            (setq pos next)))
+        (goto-char (restore at))
+        (dolist (view views)
+          (pcase-let ((`(,win ,point-at ,start) view))
+            (if point-at
+                (progn
+                  (set-window-point win (restore point-at))
+                  (set-window-start win (restore start) t))
+              (set-window-point win (point-max))
+              (with-selected-window win (recenter -1))))))
+      (setq agent-chat--history-face-remapping (copy-tree face-remapping-alist))
+      (set-buffer-modified-p nil))))
+
 (defun agent-chat--render-history (window)
   "Update real message text for WINDOW without moving the draft or focus."
-  (let* ((face-remapping-alist (buffer-local-value 'face-remapping-alist (window-buffer window)))
-         (rendered (agent-chat--history-text window))
-         (key agent-chat--render-cache)
-         (buffer (window-buffer window)))
+  (let* ((buffer (window-buffer window))
+         (face-remapping-alist (buffer-local-value 'face-remapping-alist buffer))
+         (key (agent-chat--history-layout window)))
     (with-current-buffer buffer
-      (cond
-       ((equal-including-properties key agent-chat--history-render-key)
-        ;; A fresh publish can produce the same view.  Acknowledge its cache
-        ;; object so the post-command hook can compare by identity.
-        (setq agent-chat--history-render-key key))
-       ;; Keep native selections stable until the next ordinary command.
-       ((not (use-region-p))
-        (let* ((windows (get-buffer-window-list buffer nil t))
-               (views (mapcar (lambda (win)
-                                (list win (agent-chat--reading-anchor (window-point win))
-                                      (agent-chat--reading-anchor (window-start win))
-                                      agent-chat--history-follow)) windows))
-               (point-anchor (agent-chat--reading-anchor (point)))
-               (text (agent-chat--reading-text rendered))
-               (inhibit-read-only t)
-               (agent-chat--drawing t))
-          (with-temp-buffer
-            (insert text)
-            (let ((source (current-buffer)))
-              (with-current-buffer buffer
-                (replace-region-contents (point-min) (point-max)
-                                         (lambda () source) 0.05))))
-          ;; Native diff preserves matching characters and their old
-          ;; properties.  Controls can become enabled without changing
-          ;; their label, so always install the current render's props.
-          (set-text-properties (point-min) (point-max) nil)
-          (let ((at 0) next)
-            (while (< at (length text))
-              (setq next (next-property-change at text (length text)))
-              (set-text-properties (1+ at) (1+ next) (text-properties-at at text))
-              (setq at next)))
-          (goto-char (agent-chat--reading-anchor-position point-anchor))
-          (dolist (view views)
-            (pcase-let ((`(,win ,at ,start ,follow) view))
-              (if follow
-                  (progn
-                    (set-window-point win (point-max))
-                    (with-selected-window win (recenter -1)))
-                (set-window-point win (agent-chat--reading-anchor-position at))
-                (set-window-start win (agent-chat--reading-anchor-position start) t))))
-          (setq agent-chat--history-render-key key
-                agent-chat--history-face-remapping (copy-tree face-remapping-alist)
-                agent-chat--history-start (window-start window))
-          (set-buffer-modified-p nil)))))))
+      (unless (or (eq key agent-chat--history-render-key) (use-region-p))
+        (when-let* ((change (agent-chat--history-change key)))
+          (apply #'agent-chat--replace-history change)
+          (setq agent-chat--history-start (window-start window)))
+        ;; A fresh publish can produce the same view.  Acknowledge it so
+        ;; the post-command hook can compare by identity.
+        (setq agent-chat--history-render-key key)))))
 
 (defun agent-chat--redraw ()
   "Maintain the native view and render the latest conversation."
@@ -4405,7 +5025,7 @@ This changes only presentation; native prompt editing keys remain inherited."
       (let ((number -1) choices)
         (dolist (entry (agent-chat--visible-history))
           (cl-incf number)
-          (when (memq (plist-get entry :role) '(reasoning tool))
+          (when (memq (plist-get entry :role) '(reasoning tool subagent))
             (push (cons (format "%d · %s" (1+ number)
                                 (truncate-string-to-width (plist-get entry :text) 70 nil nil "…"))
                         number) choices)))
@@ -4469,9 +5089,7 @@ This changes only presentation; native prompt editing keys remain inherited."
        (agent-chat--session-busy agent-chat--session)
        (not (agent-chat--session-cancelling agent-chat--session))
        (not (agent-chat--queue-steering-p))
-       (or (eq (agent-chat--session-agent agent-chat--session) 'agy)
-           (and (fboundp 'codex-acp-steer-ready-p)
-                (codex-acp-steer-ready-p (agent-chat--session-client agent-chat--session))))))
+       (agent-chat--capability agent-chat--session 'steer)))
 
 (defun agent-chat--agy-steer (session prompt steering success failure)
   "Send PROMPT to Antigravity SESSION using STEERING, then call SUCCESS or FAILURE."
@@ -4481,12 +5099,16 @@ This changes only presentation; native prompt editing keys remain inherited."
    session (acp-make-session-prompt-request
             :session-id (agent-chat--session-id session) :prompt prompt)
    (lambda (response)
-     (funcall success nil)
-     (when-let* ((event (plist-get steering :initial-end)))
-       (agent-chat--finish-turn
-        session (if (eq (plist-get event :type) 'error)
-                    event
-                  (list :type 'done :stop-reason (map-elt response 'stopReason))))))
+     (let ((finish
+            (lambda (event)
+              (funcall success nil)
+              (agent-chat--finish-turn
+               session (if (equal (plist-get event :stop-reason) "end_turn")
+                           (list :type 'done :stop-reason (map-elt response 'stopReason))
+                         event)))))
+       (if-let* ((event (plist-get steering :initial-end)))
+           (funcall finish event)
+         (setf (plist-get steering :finish) finish))))
    (lambda (err)
      (funcall failure err)
      (when-let* ((event (plist-get steering :initial-end)))
@@ -4499,9 +5121,10 @@ This changes only presentation; native prompt editing keys remain inherited."
     (user-error "Steer needs a supported active turn and no pending Steer"))
   (let* ((session agent-chat--session)
          (prompt (plist-get entry :prompt))
-         (agy (eq (agent-chat--session-agent session) 'agy))
-         (message (list :role 'user :text (agent-chat--image-copy prompt)))
-         (steering (list :message message :initial-end nil :predecessors nil)))
+         (method (agent-chat--capability session 'steer))
+         (agy (eq method 'prompt))
+         (message (agent-chat--prompt-entry prompt))
+         (steering (list :message message :initial-end nil :finish nil :predecessors nil)))
     (unless (equal (agent-chat--workspace-key (plist-get entry :directory))
                    (agent-chat--workspace-key (agent-chat--session-cwd session)))
       (user-error "Queued prompt belongs to a different workspace"))
@@ -4532,8 +5155,10 @@ This changes only presentation; native prompt editing keys remain inherited."
                          (setq agent-chat--queue (delq entry agent-chat--queue))
                          (setf (agent-chat--state-history agent-chat--state)
                                (append (agent-chat--state-history agent-chat--state) (list message))))
-                       (agent-chat-archive-record (agent-chat--session-archive session) "steered prompt"
-                                                  (vconcat (agent-chat--prompt-content prompt))))
+                       (agent-chat--with-archive-warning session
+                         (agent-chat-archive-record (agent-chat--session-archive session) "steered prompt"
+                                                    (vconcat (agent-chat--prompt-content prompt))
+                                                    (plist-get message :sent-at))))
                    (when agy (agent-chat--restore-agy-steer))
                    ;; A timeout may leave delivery uncertain.  Never resend
                    ;; automatically as a new turn after a failed Steer.
@@ -4551,8 +5176,8 @@ This changes only presentation; native prompt editing keys remain inherited."
                 (failure (lambda (error-data) (settle nil error-data))))
             (if agy
                 (agent-chat--agy-steer session blocks steering success failure)
-              (codex-acp-steer (agent-chat--session-client session) (agent-chat--session-id session)
-                               blocks success failure)))
+              (funcall method (agent-chat--session-client session) (agent-chat--session-id session)
+                       blocks success failure)))
         (error (settle nil `((message . ,(error-message-string err)))))))))
 
 (defun agent-chat--queue-pause (reason)
@@ -4817,6 +5442,94 @@ Resubmission uses ordinary send/queue behavior and does not retain its slot."
           (atomic-change-group (delete-region (point-min) (point-max)))))
       (agent-chat--redraw))))
 
+(defun agent-chat--stoppable-tasks (session)
+  "List current stop targets for SESSION as (LABEL TYPE ID IDENTITY).
+A child can be interrupted even while its parent is waiting for it."
+  (let* ((activity (gethash session agent-chat--activities))
+         (tasks (agent-chat--background-tasks session))
+         choices)
+    (dolist (pair (and activity (eq (agent-chat--session-phase session) 'ready)
+                       (agent-chat--activity-children activity)))
+      (let* ((child (cdr pair))
+             (entry (agent-chat--child-entry child))
+             (token (plist-get entry :cancel-token)))
+        (when (and token (equal (agent-chat--child-phase child) "running")
+                   (not (equal (car pair) (agent-chat--session-id session))))
+          (push (list (format "Subagent  %s" (agent-chat--child-title child))
+                      'subagent (car pair) token)
+                choices))))
+    (when (and (vectorp tasks) (agent-chat--capability session 'stop-terminal))
+      (seq-doseq (task tasks)
+        (when-let* (((equal (map-elt task 'type) "terminal"))
+                    (id (map-elt task 'terminalId))
+                    ((stringp id)))
+          (push (list (format "Terminal %s  %s" id
+                              (agent-chat--session-title-label (map-elt task 'command)))
+                      'terminal id (map-elt task 'toolCallId))
+                choices))))
+    (nreverse choices)))
+
+(defun agent-chat--pick-stop-target (choices entry)
+  "Choose a task from CHOICES, restricting an explicit history ENTRY to itself."
+  (pcase (plist-get entry :role)
+    ('subagent
+     (or (seq-find (lambda (choice)
+                     (and (eq (nth 1 choice) 'subagent)
+                          (eq (nth 3 choice) (plist-get entry :cancel-token))))
+                   choices)
+         (user-error "This subagent has no cancellable turn")))
+    ('tool
+     (or (and (plist-get entry :tool-id)
+              (member (plist-get entry :tool-status) '(nil "pending" "in_progress"))
+              (memq entry (agent-chat--state-history agent-chat--state))
+              (seq-find (lambda (choice)
+                          (and (eq (nth 1 choice) 'terminal)
+                               (equal (nth 3 choice) (plist-get entry :tool-id))))
+                        choices))
+         (user-error "This tool has no running background terminal")))
+    (_
+     (unless choices (user-error "No stoppable background tasks or subagents"))
+     (let ((items (cl-loop for choice in choices for n from 1
+                           collect (cons (format "%d  %s" n (car choice)) choice))))
+       (or (cdr (assoc (completing-read "Stop task: " items nil t) items))
+           (user-error "No task selected"))))))
+
+(defun agent-chat-stop-task (&optional choose)
+  "Stop the subagent or background terminal at point.
+In the draft, elsewhere in history or with prefix CHOOSE, select one
+task from this conversation.  Leave the parent turn and queue alone."
+  (interactive "P")
+  (let ((index (and (not choose) (derived-mode-p 'agent-chat-history-mode)
+                    (get-text-property (point) 'agent-chat-source-entry))))
+    (agent-chat--with-conversation
+      (let ((session agent-chat--session))
+        (agent-chat--require-ready session)
+        (let* ((client (agent-chat--session-client session))
+               (id (agent-chat--session-id session))
+               (entry (and (integerp index) (nth index (agent-chat--visible-history))))
+               (target (agent-chat--pick-stop-target
+                        (agent-chat--stoppable-tasks session) entry)))
+          ;; Process filters run while completing-read is active.
+          (unless (and (agent-chat--live-p session)
+                       (eq (agent-chat--session-phase session) 'ready)
+                       (eq client (agent-chat--session-client session))
+                       (equal id (agent-chat--session-id session))
+                       (member (cdr target) (mapcar #'cdr (agent-chat--stoppable-tasks session))))
+            (user-error "Task or session changed. Select again"))
+          (pcase-let ((`(,label ,type ,task-id ,_) target))
+            (pcase type
+              ('subagent
+               (acp-send-notification
+                :client client
+                :notification (acp-make-session-cancel-notification :session-id task-id))
+               (message "Sent interrupt to %s" label))
+              ('terminal
+               (funcall (agent-chat--capability session 'stop-terminal) client task-id
+                (lambda (_reply) (message "Stopped terminal %s" task-id))
+                (lambda (err)
+                  (message "Could not stop terminal %s: %s"
+                           task-id (agent-chat--error-text err))))))))))))
+
 (defun agent-chat-interrupt ()
   "Interrupt this conversation's active turn and stop queued delivery.
 Pending prompts stay queued until explicitly continued."
@@ -4904,7 +5617,9 @@ Pending prompts stay queued until explicitly continued."
 (defun agent-chat--begin-connection (agent &optional startup)
   "Create AGENT's client using the explicit STARTUP action plist.
 Actions are new, select, browse, load and fork; load/fork also carry :id."
-  (let* ((config (alist-get agent agent-chat-agents))
+  (let* ((previous (and (plist-get startup :reconnect) agent-chat--session
+                        (agent-chat--session-client agent-chat--session)))
+         (config (alist-get agent agent-chat-agents))
          (remote (file-remote-p default-directory))
          (maker (unless (eq agent-chat--client-maker-override :external)
                   (or agent-chat--client-maker-override
@@ -4933,6 +5648,10 @@ Actions are new, select, browse, load and fork; load/fork also carry :id."
                     (acp-make-client :context-buffer (current-buffer)
                                      :command (car argv) :command-params (cdr argv)
                                      :environment-variables (plist-get config :environment)))))
+          (when-let* (previous
+                      (client (agent-chat--session-client session))
+                      (prepare (map-elt client :prepare-reconnect)))
+            (funcall prepare previous client (plist-get startup :id)))
           (agent-chat--connect session))
       (error (agent-chat--connection-error session (error-message-string err))))))
 
@@ -5130,18 +5849,23 @@ Display with `pop-to-buffer', respecting `display-buffer-alist'."
               (agent-chat--redraw))
             buffer))))))
 
+(defvar agent-chat--new-window nil
+  "Target window dynamically bound by `agent-chat-new' for startup.")
+
 (defun agent-chat-new (&optional choose-agent)
   "Start a fresh conversation in the current workspace and scope.
 Reuse the current agent in an Agent Chat conversation.
 With CHOOSE-AGENT (a prefix argument), or outside a conversation,
-prompt for an agent instead."
+prompt for an agent instead.
+See `agent-chat-new-same-window' for window placement."
   (interactive "P")
   (agent-chat--with-command-buffer (agent-chat--require-conversation t)
-    (let ((current (and (derived-mode-p 'agent-chat-mode) agent-chat--session)))
-      (agent-chat (if (and current (not choose-agent))
+    (let* ((current (and (derived-mode-p 'agent-chat-mode) agent-chat--session))
+           (agent (if (and current (not choose-agent))
                       (agent-chat--session-agent current)
-                    (agent-chat--read-agent))
-                  nil t))))
+                    (agent-chat--read-agent)))
+           (agent-chat--new-window (and agent-chat-new-same-window (selected-window))))
+      (agent-chat agent nil t))))
 
 (defun agent-chat--reuse-saved-session (directory agent scope id)
   "Show AGENT's saved session ID already open through the configured backend."
@@ -5187,16 +5911,7 @@ command.  Keep the draft and selected pane; failures retain the old title."
   (agent-chat--with-conversation
     (let* ((session agent-chat--session)
            (client (and session (agent-chat--session-client session)))
-           (method
-            (cond
-             ((and (map-elt client :codex-acp-state)
-                   (fboundp 'codex-acp-rename-session)) 'bridge)
-             ((and session
-                   (map-contains-key (map-elt (agent-chat--session-capabilities session)
-                                              'sessionCapabilities) 'title)) 'title)
-             ((and session
-                   (seq-find (lambda (command) (equal (map-elt command 'name) "rename"))
-                             (agent-chat--session-commands session))) 'command))))
+           (method (agent-chat--capability session 'rename)))
       (unless (and session (agent-chat--live-p session)
                    (agent-chat--session-id session)
                    (eq (agent-chat--session-phase session) 'ready))
@@ -5247,7 +5962,7 @@ command.  Keep the draft and selected pane; failures retain the old title."
                   (lambda (error-data) (finish nil error-data)) agent-chat-connect-timeout))
                 ('command
                  (agent-chat--send
-                  session (list :prompt (concat "/rename " title))
+                  session (list :control t :prompt (concat "/rename " title))
                   (lambda (event)
                     (pcase (plist-get event :type)
                       ('done (finish nil (unless (equal (plist-get event :stop-reason) "end_turn")
@@ -5281,9 +5996,7 @@ Keep the original draft, queue and permissions in their owning conversation."
                           (plist-get (alist-get (agent-chat--session-agent session) agent-chat-agents)
                                      :client-maker)
                           :external))
-             (settings (cl-loop for category in '("model" "thought_level")
-                                 for option = (car (agent-chat--session-options session category))
-                                 when option collect (cons category (map-elt option 'currentValue)))))
+             (settings (agent-chat--capture-fork-settings session)))
         (agent-chat--start
          (agent-chat--session-agent session) (agent-chat--session-cwd session) agent-chat--scope
          (list :action 'fork :id source-id
@@ -5317,6 +6030,13 @@ Keep the original draft, queue and permissions in their owning conversation."
                  ('codex (equal program "codex-acp"))
                  ('dsh (and (stringp program)
                             (equal (file-name-nondirectory program) "dsh")))))))))
+
+(defun agent-chat--handoff-targets (session)
+  "Return names of configured local handoff targets for SESSION."
+  (cl-loop for (key . config) in agent-chat-agents
+           when (and (not (eq key (agent-chat--session-agent session)))
+                     (agent-chat--handoff-target-p key config agent-chat--scope))
+           collect (symbol-name key)))
 
 (defun agent-chat--handoff-release (startup)
   "Release the source of the handoff described by STARTUP."
@@ -5353,10 +6073,32 @@ Keep the original draft, queue and permissions in their owning conversation."
           (list :action 'new :origin-window (plist-get startup :origin-window)
                 :origin-buffer (plist-get startup :origin-buffer)))))
 
+(defun agent-chat--handoff-select-workspaces (archive)
+  "Choose additional workspaces to copy into ARCHIVE for one handoff."
+  (when (agent-chat-archive-visits archive)
+    (let* ((cwd (agent-chat-archive--cwd archive))
+           (rows (agent-chat-archive-workspaces archive))
+           (others (cl-loop for row in rows unless (equal cwd (car row))
+                            collect (cons (agent-chat-archive-workspace-label row) (car row))))
+           selected)
+      (while others
+        (let* ((done (if selected "Finish selection" "Current workspace only"))
+               (choice (completing-read
+                        (format "Include %s. Copy another workspace's history and attachments? "
+                                (agent-chat-archive-workspace-label (assoc cwd rows)))
+                        (cons done (mapcar #'car others)) nil t nil nil done))
+               (entry (assoc choice others)))
+          (if entry
+              (progn (push (cdr entry) selected) (setq others (delq entry others)))
+            (setq others nil))))
+      selected)))
+
 ;;;###autoload
-(defun agent-chat-fork-to-agent (&optional agent)
-  "Hand off the current local conversation to another AGENT in a new buffer."
-  (interactive)
+(defun agent-chat-fork-to-agent (&optional agent workspaces)
+  "Hand off the current local conversation to another AGENT in a new buffer.
+Include the current workspace and optionally copy history from WORKSPACES.
+Interactively, offer recorded workspaces and default to the current one."
+  (interactive (list nil 'ask))
   (agent-chat--with-conversation
     (unless (and (agent-chat--handoff-ready-p) (not agent-chat--handoff-pending))
       (user-error "Handoff requires a ready local session with no active turn, approvals or queue"))
@@ -5364,22 +6106,25 @@ Keep the original draft, queue and permissions in their owning conversation."
            (cwd (agent-chat--session-cwd source))
            (origin-window (selected-window))
            (origin-buffer (window-buffer origin-window))
-           (choices (cl-loop for (key . config) in agent-chat-agents
-                             when (and (not (eq key (agent-chat--session-agent source)))
-                                       (agent-chat--handoff-target-p key config agent-chat--scope))
-                             collect (symbol-name key)))
+           (choices (agent-chat--handoff-targets source))
            (archive (or (agent-chat--session-archive source)
                         (agent-chat--archive-open source 'resume)))
-           (coverage (agent-chat-archive-coverage archive)))
+           coverage)
       (unless choices (user-error "No other local agent supports handoff"))
+      (agent-chat-archive-flush archive)
+      (when (eq workspaces 'ask)
+        (setq workspaces (agent-chat--handoff-select-workspaces archive)))
+      (setq coverage (agent-chat-archive-coverage archive workspaces))
       (setq agent (or agent (intern (completing-read (format "Fork to agent [%s]: " coverage)
                                                     choices nil t))))
       (unless (member (symbol-name agent) choices) (user-error "Agent does not support this handoff"))
       (unless (and (eq source agent-chat--session) (agent-chat--handoff-ready-p)
+                   (eq archive (agent-chat--session-archive source))
+                   (equal cwd (agent-chat--session-cwd source))
                    (not agent-chat--handoff-pending))
         (user-error "The source conversation is no longer ready to hand off"))
-      (setq coverage (agent-chat-archive-coverage archive))
-      (let* ((manifest (agent-chat-archive-snapshot archive cwd coverage))
+      (setq coverage (agent-chat-archive-coverage archive workspaces))
+      (let* ((manifest (agent-chat-archive-snapshot archive cwd coverage workspaces))
              (token (make-symbol "handoff"))
              (startup (list :action 'handoff :handoff manifest :handoff-token token
                             :source-session source :source-history (agent-chat--state-history agent-chat--state)
@@ -5436,7 +6181,10 @@ STARTUP is an action plist.  Pickers and forks display after completion."
                     agent-chat--startup-pending (memq (plist-get startup :action) '(select browse fork handoff)))
         (agent-chat--attach (agent-chat--state-create) nil label))
       (unless (buffer-local-value 'agent-chat--startup-pending buffer)
-        (pop-to-buffer buffer))
+        (if (and (window-live-p agent-chat--new-window)
+                 (not (window-dedicated-p agent-chat--new-window)))
+            (select-window (agent-chat-view-show buffer agent-chat--new-window))
+          (pop-to-buffer buffer)))
       (with-current-buffer buffer
         (when agent-chat--startup-pending
           (message (if (eq (plist-get startup :action) 'handoff)
@@ -5447,20 +6195,138 @@ STARTUP is an action plist.  Pickers and forks display after completion."
         (agent-chat--redraw))
       buffer)))
 
+(defun agent-chat--workspace-change-blocker ()
+  "Return why the current conversation cannot switch workspaces, or nil."
+  (let ((session agent-chat--session))
+    (cond
+     ((or (not session) (not (agent-chat--live-p session))
+          (not (eq (agent-chat--session-phase session) 'ready))
+          (not (agent-chat--session-id session)))
+      "Wait for the session to be ready")
+     ((agent-chat--session-permissions session) "Resolve pending approvals first")
+     (agent-chat--handoff-pending "Wait for the handoff to finish")
+     ((agent-chat-archive-undelivered-handoff (agent-chat--session-archive session))
+      "Send the pending handoff first")
+     ((eq session agent-chat--rename-pending) "Wait for the rename to finish")
+     ((agent-chat--queue-steering-p) "Wait for the Steer acknowledgement")
+     ((or (agent-chat--session-busy session) (agent-chat--session-cancelling session))
+      "Wait for the conversation to be idle before changing workspace")
+     ((not (agent-chat--capability session 'workspace))
+      "This connection does not support changing workspace")
+     (t (when-let* ((check (agent-chat--capability session 'workspace-blocker)))
+          (funcall check (agent-chat--session-client session) (agent-chat--session-id session)))))))
+
 (defun agent-chat--workspace-change-ready-p ()
   "Whether the current conversation can switch workspaces."
-  (let ((session agent-chat--session))
-    (and session (agent-chat--live-p session)
-         (eq (agent-chat--session-phase session) 'ready)
-         (not (agent-chat--session-busy session))
-         (not (agent-chat--session-cancelling session))
-         (not (agent-chat--queue-steering-p))
-         (fboundp 'codex-acp-workspace-change-supported-p)
-         (codex-acp-workspace-change-supported-p (agent-chat--session-client session)))))
+  (not (agent-chat--workspace-change-blocker)))
 
-(defun agent-chat--set-workspace (session directory)
+(defun agent-chat--drop-workspace-candidate ()
+  "Release a provisional connection without touching the original conversation."
+  (when-let* ((candidate agent-chat--workspace-candidate))
+    (setq agent-chat--workspace-candidate nil)
+    (agent-chat--disconnect candidate)))
+
+(defun agent-chat--workspace-response-matches-p (response target)
+  "Check RESPONSE's directory against TARGET when the peer reports it."
+  (let ((cwd (map-elt response 'cwd)))
+    (or (not cwd)
+        (and (stringp cwd) (file-name-absolute-p cwd)
+             (equal (agent-chat--workspace-key cwd) (agent-chat--workspace-key target))))))
+
+(defun agent-chat--fork-workspace (session target success failure)
+  "Fork SESSION in TARGET, then load the branch before calling SUCCESS.
+Keep the source connection intact on FAILURE.  AGY accepts session/resume
+with another cwd but keeps executing commands in the original workspace."
+  (let* ((client (agent-chat--session-client session))
+         (id (agent-chat--session-id session))
+         (settings (agent-chat--capture-fork-settings session))
+         (title (agent-chat--session-title session))
+         (new (funcall (map-elt client :workspace-forker) client id target))
+         (candidate (agent-chat--session-create
+                     :client new :buffer (current-buffer) :cwd target
+                     :agent (agent-chat--session-agent session))))
+    (when (or (not new) (eq new client))
+      (error "Workspace fork requires a separate connection"))
+    (setq agent-chat--workspace-candidate candidate)
+    (agent-chat--subscribe candidate)
+    (cl-labels
+        ((restore-title ()
+           ;; A workspace fork gets a new ID.  Persist the title on the
+           ;; branch so a later session/list or reconnect can recover it.
+           (if (and (stringp title) (not (string-blank-p title))
+                    (not (equal title (agent-chat--session-title candidate)))
+                    (eq (agent-chat--capability candidate 'rename) 'title))
+               (agent-chat--request
+                candidate `((:method . "session/set_title")
+                            (:params . ((sessionId . ,(agent-chat--session-id candidate))
+                                        (title . ,title))))
+                (lambda (response)
+                  (if (equal title (map-elt response 'title))
+                      (progn (setf (agent-chat--session-title candidate) title)
+                             (funcall success candidate))
+                    (funcall failure "Agent did not restore the session title")))
+                failure agent-chat-connect-timeout)
+             (unless (agent-chat--session-title candidate)
+               (setf (agent-chat--session-title candidate) title))
+             (funcall success candidate)))
+         (loaded (result)
+           (cond
+            ((and (map-elt result 'sessionId)
+                  (not (equal (map-elt result 'sessionId) (agent-chat--session-id candidate))))
+             (funcall failure "Agent loaded a different session"))
+            ((not (agent-chat--workspace-response-matches-p result target))
+             (funcall failure "Agent loaded the branch in a different directory"))
+            (t
+             (setf (agent-chat--session-model candidate) (map-elt result 'models)
+                   (agent-chat--session-mode candidate) (map-elt result 'modes)
+                   (agent-chat--session-config-options candidate)
+                   (map-elt result 'configOptions (agent-chat--session-config-options candidate)))
+             (agent-chat--restore-fork-settings candidate settings #'restore-title failure))))
+         (forked (response)
+           (let ((branch (map-elt response 'sessionId)))
+             (cond
+              ((not (and (stringp branch) (not (string-blank-p branch)) (not (equal branch id))))
+               (funcall failure "Agent returned an invalid workspace fork ID"))
+              ((not (agent-chat--workspace-response-matches-p response target))
+               (funcall failure "Agent forked in a different directory"))
+              (t
+               (setf (agent-chat--session-id candidate) branch
+                     (agent-chat--session-startup candidate) (list :action 'load :id branch :reconnect t))
+               (agent-chat--request
+                candidate (acp-make-session-load-request :session-id branch :cwd target :mcp-servers [])
+                #'loaded failure agent-chat-connect-timeout)))))
+         (initialized (response)
+           (setf (agent-chat--session-capabilities candidate) (map-elt response 'agentCapabilities)
+                 (agent-chat--session-auth-methods candidate) (map-elt response 'authMethods))
+           (if (and (equal (map-elt response 'protocolVersion) 1)
+                    (agent-chat--fork-supported-p candidate))
+               (agent-chat--request
+                candidate (acp-make-session-fork-request :session-id id :cwd target)
+                #'forked failure agent-chat-connect-timeout)
+             (funcall failure "New connection must support session/fork and session/load"))))
+      (agent-chat--request candidate (agent-chat--initialize-request candidate)
+                           #'initialized failure agent-chat-connect-timeout))))
+
+(defun agent-chat--adopt-workspace-client (old new archive)
+  "Commit NEW after a successful workspace fork, retiring OLD."
+  (setq agent-chat--workspace-candidate nil)
+  (agent-chat--disconnect old)
+  (setq agent-chat--session new
+        agent-chat--adapter (lambda (request emit) (agent-chat--send new request emit)))
+  (agent-chat--session-ready new)
+  (agent-chat--set-workspace new (agent-chat--session-cwd new) archive)
+  (agent-chat-quota--clear)
+  (when (agent-chat--capability new 'quota)
+    (agent-chat-quota--start (agent-chat--session-client new))))
+
+(defun agent-chat--set-workspace (session directory archive)
   "Update SESSION's Emacs buffers and confirmed pending prompts to DIRECTORY."
   (setf (agent-chat--session-cwd session) directory)
+  (puthash session archive agent-chat--session-archives)
+  (setq agent-chat--handoff-view
+        (and archive agent-chat--handoff-view
+             (cons archive (cdr agent-chat--handoff-view))))
+  (agent-chat--archive-flush session)
   (setq default-directory directory agent-chat--render-cache nil
         agent-chat--render-block-cache nil agent-chat--file-image-cache nil)
   (agent-chat--reset-png-file-thumbnails)
@@ -5474,73 +6340,111 @@ STARTUP is an action plist.  Pickers and forks display after completion."
   (dolist (entry agent-chat--queue) (setf (plist-get entry :directory) directory))
   (agent-chat--queue-changed))
 
+(defun agent-chat--move-workspace (session target method)
+  "Move SESSION to TARGET using METHOD, committing only after confirmation."
+  (let* ((old (agent-chat--session-archive session))
+         (client (agent-chat--session-client session))
+         archive done)
+    (if (eq method 'fork)
+        (agent-chat-archive-flush old)
+      (setq archive (agent-chat-archive-for-workspace
+                     old target (agent-chat--session-agent session) agent-chat--scope
+                     (agent-chat--session-id session))))
+    (setf (agent-chat--session-phase session) 'changing-workspace)
+    (agent-chat-prompt-suggestions--clear)
+    (agent-chat--refresh-session session)
+    (cl-labels
+        ((finish (err &optional replacement)
+           (when (and (not done) (agent-chat--live-p session)
+                      (eq (agent-chat--session-phase session) 'changing-workspace))
+             (setq done t)
+             (with-current-buffer (agent-chat--session-buffer session)
+               (if err
+                   (progn
+                     (agent-chat--drop-workspace-candidate)
+                     (setf (agent-chat--session-phase session)
+                           (if (agent-chat--capability session 'workspace) 'ready 'disconnected))
+                     (let ((text (format "Workspace change failed: %s" (agent-chat--error-text err))))
+                       (agent-chat--notice session text)
+                       (agent-chat--queue-schedule)
+                       (message "%s" text)))
+                 (if replacement
+                     (agent-chat--adopt-workspace-client session replacement archive)
+                   (setf (agent-chat--session-phase session) 'ready)
+                   (agent-chat--set-workspace session target archive))
+                 (message "Workspace changed to %s" (abbreviate-file-name target))))))
+         (accepted (&optional replacement)
+           ;; A branch's archive key must use its new ID, never the source ID.
+           (when (and replacement (not done))
+             (condition-case err
+                 (setq archive (agent-chat-archive-for-workspace
+                                old target (agent-chat--session-agent session)
+                                agent-chat--scope (agent-chat--session-id replacement)))
+               (error (finish (error-message-string err)))))
+           (finish nil replacement))
+         (failed (reason) (finish (or reason "Agent rejected the change"))))
+      (condition-case err
+          (if (eq method 'fork)
+              ;; A synchronous client may reply inside the request's
+              ;; temporary binding of `default-directory'.
+              (let ((sending t) branch)
+                (agent-chat--fork-workspace
+                 session target
+                 (lambda (new) (if sending (setq branch new) (accepted new))) #'failed)
+                (setq sending nil)
+                (when branch (accepted branch)))
+            (funcall method client (agent-chat--session-id session) target #'accepted #'failed))
+        (quit (failed "Cancelled") (signal (car err) (cdr err)))
+        (error (failed (error-message-string err)))))))
+
 (defun agent-chat-change-workspace (&optional directory)
-  "Change this idle Codex session's working DIRECTORY on the same host."
+  "Change this idle conversation's working DIRECTORY on the same host.
+AGY continues on a new branch in DIRECTORY and leaves the source session
+in the original workspace.  Emacs Codex and Magent retain the session ID."
   (interactive)
   (agent-chat--with-conversation
-    (let* ((session agent-chat--session)
-           (client (and session (agent-chat--session-client session))))
+    (let ((session agent-chat--session))
       (agent-chat--require-ready session)
-      (unless (and (fboundp 'codex-acp-workspace-change-supported-p)
-                   (codex-acp-workspace-change-supported-p client))
-        (user-error "Changing workspace requires the Emacs Codex backend"))
-      (unless (agent-chat--workspace-change-ready-p)
-        (user-error "Wait for the current turn to settle before changing workspace"))
+      (when-let* ((reason (agent-chat--workspace-change-blocker)))
+        (user-error "%s" reason))
       (let* ((origin (agent-chat--session-cwd session))
              (target (agent-chat--normalize-directory
                       (or directory (read-directory-name "Change workspace to: " origin nil t)))))
         (unless (equal (agent-chat--remote-prefix origin) (agent-chat--remote-prefix target))
           (user-error "The new workspace must be on the same host"))
         (unless (equal (agent-chat--workspace-key origin) (agent-chat--workspace-key target))
+          (unless (file-directory-p target) (user-error "Workspace directory does not exist"))
           (when (and agent-chat--queue
                      (not (yes-or-no-p (format "Move %d pending prompts to %s? "
                                               (length agent-chat--queue) (abbreviate-file-name target)))))
             (user-error "Workspace change cancelled"))
-          (unless (and (eq agent-chat--session session) (agent-chat--workspace-change-ready-p))
+          (unless (and (eq agent-chat--session session)
+                       (equal (agent-chat--session-cwd session) origin))
             (user-error "The conversation changed while choosing a workspace"))
-          (setf (agent-chat--session-phase session) 'changing-workspace)
-          (agent-chat-prompt-suggestions--clear)
-          (agent-chat--refresh-session session)
-          (cl-labels
-              ((finish (err)
-                 (when (agent-chat--live-p session)
-                   (with-current-buffer (agent-chat--session-buffer session)
-                     (when (eq (agent-chat--session-phase session) 'changing-workspace)
-                       (setf (agent-chat--session-phase session)
-                             (if (codex-acp-workspace-change-supported-p client) 'ready 'disconnected)))
-                     (if err
-                         (let ((text (format "Workspace change failed: %s" (agent-chat--error-text err))))
-                           (agent-chat--notice session text)
-                           (agent-chat--queue-schedule)
-                           (message "%s" text))
-                       (agent-chat--set-workspace session target)
-                       (message "Workspace changed to %s" (abbreviate-file-name target)))))))
-            (condition-case err
-                (codex-acp-change-workspace client target (lambda () (finish nil)) #'finish)
-              (quit (finish "Cancelled") (signal (car err) (cdr err)))
-              (error (finish (error-message-string err))))))))))
+          (when-let* ((reason (agent-chat--workspace-change-blocker)))
+            (user-error "%s" reason))
+          (agent-chat--move-workspace session target (agent-chat--capability session 'workspace)))))))
 
 (defun agent-chat--restart-connection (startup)
-  "Replace this buffer's connection using STARTUP, or start a new session."
+  "Replace this buffer's connection using the saved load action STARTUP."
   (let ((agent (agent-chat--session-agent agent-chat--session)))
     (agent-chat--disconnect agent-chat--session)
     (setf (agent-chat--state-status agent-chat--state) 'idle)
-    (unless startup
-      (agent-chat--append agent-chat--state 'notice
-                          "New session · Earlier messages are not included in its context"))
     (agent-chat--begin-connection agent startup)
     (agent-chat--publish)))
 
 (defun agent-chat-reconnect ()
-  "Retry a failed load of the same saved session, retaining the draft.
-Otherwise start a new session with earlier messages kept for reading."
+  "Reconnect to the same session, retaining the draft and pausing the queue.
+Retry a failed load by ID.  Use `agent-chat-new' for a new conversation."
   (interactive)
   (agent-chat--with-conversation
     (unless agent-chat--session (user-error "No agent configured"))
-    (let ((retry (agent-chat--retry-load-startup agent-chat--session)))
+    (let ((startup (agent-chat--reconnect-startup agent-chat--session)))
+      (unless startup
+        (user-error "Cannot restore this session.  Use ? l for saved sessions or ? n for a new one"))
       ;; A dead transport must not prevent explicit recovery.
       (ignore-errors (agent-chat-interrupt))
-      (agent-chat--restart-connection retry))))
+      (agent-chat--restart-connection startup))))
 
 (defun agent-chat--authentication-available-p ()
   "Whether this conversation currently supports interactive authentication."
@@ -5553,7 +6457,7 @@ Otherwise start a new session with earlier messages kept for reading."
          (length> (agent-chat--session-auth-methods agent-chat--session) 0))))
 
 (defun agent-chat-authenticate ()
-  "Authenticate using an agent-advertised method, then create a new session."
+  "Authenticate with the agent, then retry the requested session."
   (interactive)
   (agent-chat--with-conversation
     (let* ((session agent-chat--session)
@@ -5576,7 +6480,10 @@ Otherwise start a new session with earlier messages kept for reading."
         ;; Interactive authentication may take time; do not impose the handshake timeout.
         (agent-chat--request
          session (acp-make-authenticate-request :method-id method)
-         (lambda (_response) (agent-chat--new-session session)))))))
+         (lambda (_response)
+           (if (eq (plist-get (agent-chat--session-startup session) :action) 'load)
+               (agent-chat--load-startup-session session)
+             (agent-chat--new-session session))))))))
 
 (defvar agent-chat--permission-auto-queue nil
   "Arrival-ordered (SESSION . REQUEST) pairs not yet shown automatically.")
@@ -5726,7 +6633,7 @@ Also discard stale requests and release the idle timer when nothing remains."
 
 (defun agent-chat--permission-allow-once (request)
   "Return REQUEST's advertised allow_once option, or nil.
-This includes turn-scoped directory grants; session grants are never selected."
+This includes turn-scoped directory grants for explicit approval."
   (seq-find (lambda (option)
               (and (equal (map-elt option 'kind) "allow_once")
                    (stringp (map-elt option 'optionId))
@@ -5741,7 +6648,11 @@ records the failure and leaves the restored request for manual approval."
               ((agent-chat--session-busy session))
               ((not (agent-chat--session-cancelling session)))
               ((agent-chat--permission-pending-p session request))
-              (option (agent-chat--permission-allow-once request)))
+              (option (agent-chat--permission-allow-once request))
+              ;; Access to another directory always requires an explicit grant.
+              ((not (member (map-elt option 'optionId) '("allow-directory-turn" "allow-directory"))))
+              ((not (and (equal (map-elt option 'optionId) "turn")
+                         (map-elt (agent-chat--session-client session) :acp-tramp-session)))))
     (condition-case err
         (progn
           (agent-chat--permission-decide session request (map-elt option 'optionId))
@@ -6005,7 +6916,7 @@ Closing the popup leaves requests pending; cancellation is an explicit choice."
     ("interrupt" "Interrupt the active turn" agent-chat-interrupt)
     ("continue" "Continue the interrupted task" agent-chat-continue)
     ("queue" "Manage queued prompts" agent-chat-queue)
-    ("reconnect" "Reconnect with a new session" agent-chat-reconnect)
+    ("reconnect" "Reconnect to the same session" agent-chat-reconnect)
     ("login" "Authenticate with the agent" agent-chat-authenticate))
   "Local slash commands as (NAME DESCRIPTION INTERACTIVE-FUNCTION [ARG-HINT]).
 Commands with ARG-HINT accept the remaining text as one string argument.
@@ -6077,7 +6988,8 @@ Dollar skill mentions start after whitespace or an opening delimiter."
   (when-let* ((bounds (agent-chat--completion-bounds)))
     (let* ((skillp (eq (nth 2 bounds) 'skill))
            (commands (cl-loop for (name . command) in (agent-chat--commands)
-                              when (eq skillp (string-prefix-p "$" name))
+                              when (and (eq skillp (string-prefix-p "$" name))
+                                        (agent-chat--action-available-p (map-elt command 'local)))
                               collect (cons (if skillp name (concat "/" name)) command))))
       (when commands
         (list (car bounds) (cadr bounds) (mapcar #'car commands)
@@ -6236,7 +7148,9 @@ This read-only catalog is also available while a turn is running."
 (defun agent-chat--selectable-options (session &optional category phase)
   "Return SESSION's selectable settings for CATEGORY, checking its PHASE.
 PHASE defaults to ready; fork initialization explicitly uses connecting."
-  (unless (and session (agent-chat--live-p session))
+  (unless (and session (or (agent-chat--live-p session)
+                           (and (eq phase 'connecting)
+                                (agent-chat--workspace-candidate-p session))))
     (user-error "No active agent session"))
   (unless (eq (agent-chat--session-phase session) (or phase 'ready))
     (user-error "Agent is not ready"))
@@ -6273,7 +7187,8 @@ PHASE is the required session phase, defaulting to ready."
          (pcase id
            ('model (setf (alist-get 'currentModelId (agent-chat--session-model session)) value))
            ('mode (setf (alist-get 'currentModeId (agent-chat--session-mode session)) value))
-           (_ (setf (agent-chat--session-config-options session) (map-elt response 'configOptions))))
+           (_ (when (map-contains-key response 'configOptions)
+                (setf (agent-chat--session-config-options session) (map-elt response 'configOptions)))))
          (agent-chat--refresh-session session)
          (when after-set (funcall after-set)))
        (or on-failure (lambda (err) (agent-chat--notice session (agent-chat--error-text err))))
@@ -6360,11 +7275,197 @@ Ignore a superseded selection, a closed session, or a newly started turn."
            (seq-some #'agent-chat--option-values
                      (agent-chat--session-options session category))))))
 
+(defun agent-chat--action-available-p (action)
+  "Check ACTION in its owning buffer without changing slash dispatch.
+Explicitly typed unavailable commands must still fail locally."
+  (let ((session agent-chat--session))
+    (pcase action
+      ('agent-chat-fork
+       (and session (agent-chat--live-p session) (agent-chat--fork-supported-p session)
+            (if (eq (agent-chat--session-phase session) 'ready)
+                (agent-chat--session-id session)
+              (agent-chat--retry-load-startup session))))
+      ((or 'agent-chat-load-session 'agent-chat-open-history)
+       (or (agent-chat--restore-method session)
+           (and session (memq (agent-chat--session-phase session) '(failed disconnected)))))
+      ('agent-chat-rename-session
+       (when-let* ((method (agent-chat--capability session 'rename)))
+         (and (agent-chat--live-p session) (agent-chat--session-id session)
+              (eq (agent-chat--session-phase session) 'ready)
+              (not (eq session agent-chat--rename-pending))
+              (not (and (eq method 'command) (agent-chat--session-busy session))))))
+      ('agent-chat-toggle-history-recording
+       (and session (agent-chat--live-p session) (eq (agent-chat--session-phase session) 'ready)
+            (not (agent-chat--session-busy session))
+            (not (file-remote-p (agent-chat--session-cwd session)))))
+      ('agent-chat-fork-to-agent
+       (and (agent-chat--handoff-ready-p) (not agent-chat--handoff-pending)
+            (agent-chat--handoff-targets session)))
+      ('agent-chat-quota-show (or agent-chat-quota--client agent-chat-quota--buckets))
+      ('agent-chat-reconnect (agent-chat--reconnect-startup session))
+      ('agent-chat-insert-skill
+       (and session (seq-some (lambda (cmd) (string-prefix-p "$" (or (map-elt cmd 'name) "")))
+                              (agent-chat--session-commands session))))
+      ('agent-chat-authenticate (agent-chat--authentication-available-p))
+      ('agent-chat-set-model (agent-chat--help-setting-available-p "model"))
+      ('agent-chat-set-permission-mode (agent-chat--help-setting-available-p "mode"))
+      ('agent-chat-set-option (agent-chat--help-setting-available-p))
+      ('agent-chat-continue (agent-chat--continue-ready-p))
+      ('agent-chat-permissions (and session (agent-chat--session-permissions session)))
+      (_ t))))
+
+(defun agent-chat--capability-rows (session)
+  "Explain SESSION's negotiated features and live action gates in its owner.
+Return (LABEL STATUS DETAIL) rows.  Never start a request to test a feature."
+  (let* ((client (agent-chat--session-client session))
+         (remote (file-remote-p (agent-chat--session-cwd session)))
+         (busy (agent-chat--session-busy session))
+         (archive (agent-chat--session-archive session))
+         (activity (gethash session agent-chat--activities))
+         (tasks (agent-chat--stoppable-tasks session))
+         rows)
+    (cl-labels
+        ((cap (feature) (agent-chat--capability session feature))
+         (row (label status detail) (push (list label status detail) rows))
+         (available (label detail) (row label "Available" detail))
+         (blocked (label detail) (row label "Blocked" detail))
+         (missing (label detail) (row label "Not advertised" detail))
+         (adapter (label detail) (row label "No adapter" detail)))
+      (if (cap 'list) (available "List sessions" "session/list")
+        (missing "List sessions" "No session/list"))
+      (pcase (agent-chat--restore-method session)
+        ('load (available "Restore" "session/load with history replay"))
+        ('resume (available "Restore" "session/resume without replay"))
+        (_ (missing "Restore" "No session/load or session/resume")))
+      (cond ((not (cap 'fork)) (missing "Fork" "Needs session/fork and session/load"))
+            ((agent-chat--action-available-p 'agent-chat-fork) (available "Fork" "New session"))
+            (t (blocked "Fork" "Wait for a session ID")))
+      (let ((method (cap 'rename)))
+        (cond ((not method) (missing "Rename" "No title API or /rename command"))
+              ((not (agent-chat--action-available-p 'agent-chat-rename-session))
+               (blocked "Rename" (if (eq session agent-chat--rename-pending)
+                                     "A rename is pending" "Requires an idle session")))
+              (t (available "Rename" (pcase method ('command "/rename while idle")
+                                            ('bridge "Client operation") (_ "session/set_title"))))))
+      (let* ((move (cap 'workspace))
+             (reason (and move (agent-chat--workspace-change-blocker))))
+        (cond ((and (not move) (map-elt client :workspace-forker))
+               (missing "Change workspace" "Needs session/fork and session/load"))
+              ((not move) (adapter "Change workspace" "No workspace operation"))
+              (reason (blocked "Change workspace" reason))
+              (t (available "Change workspace" (if (eq move 'fork) "New session ID" "Same session ID")))))
+      (if (cap 'image) (available "Images" "ACP image input, model support may vary")
+        (missing "Images" "No ACP image input"))
+      (let ((method (cap 'steer-method)))
+        (cond ((not method) (adapter "Steer" "No active-turn input operation"))
+              ((agent-chat--session-cancelling session) (blocked "Steer" "Cancelling the turn"))
+              ((agent-chat--queue-steering-p) (blocked "Steer" "Waiting for the previous Steer"))
+              ((not busy) (blocked "Steer" "Requires an active turn"))
+              ((not (agent-chat--queue-steer-ready-p)) (blocked "Steer" "Client cannot accept input now"))
+              ((not agent-chat--queue) (blocked "Steer" "Queue a prompt first"))
+              (t (available "Steer" (if (eq method 'prompt) "Second session/prompt" "Client operation")))))
+      (cond ((agent-chat--action-available-p 'agent-chat-quota-show)
+             (available "Quota" (if agent-chat-quota--client "Account reader" "Cached quota")))
+            ((cap 'quota) (blocked "Quota" "Reader not active"))
+            (t (adapter "Quota" "No account reader for this connection")))
+      (cond ((not (cap 'suggest)) (adapter "Suggestions" "No prompt sampler"))
+            ((not agent-chat-prompt-suggestions)
+             (row "Suggestions" "Disabled" "Enable agent-chat-prompt-suggestions"))
+            ((not (agent-chat-prompt-suggestions--eligible-p session))
+             (blocked "Suggestions" "Requires an idle turn, empty queue and empty draft"))
+            (t (available "Suggestions" "After an eligible turn, uses an extra model request")))
+      (cond ((not (cap 'watch)) (adapter "Background terminals" "No background monitor"))
+            ((not (and activity (agent-chat--activity-watching activity)))
+             (blocked "Background terminals" "Monitor not active for this session"))
+            (t (available "Background terminals" (if (cap 'stop-terminal) "Watch and stop" "Watch only"))))
+      (let ((children (and activity (agent-chat--activity-children activity))))
+        (if children
+            (available "Subagents" (format "%d observed, %d independently stoppable"
+                                           (length children) (cl-count 'subagent tasks :key #'cadr)))
+          (row "Subagents" "Not observed" "Waiting for subagent updates")))
+      (dolist (entry '(("Model" "model") ("Effort" "thought_level") ("Permission mode" "mode")))
+        (let ((label (car entry)) (category (cadr entry)))
+          (cond ((agent-chat--help-setting-available-p category) (available label "Selectable"))
+                ((seq-some #'agent-chat--option-values (agent-chat--session-options session category))
+                 (blocked label "Wait for the turn to finish"))
+                (t (missing label "No selectable options")))))
+      (if (agent-chat--action-available-p 'agent-chat-insert-skill)
+          (available "Skills" "Session advertises $ commands")
+        (missing "Skills" "No $ commands"))
+      (cond (remote (row "Recording" "Local only" "TRAMP workspace")
+                    (row "Handoff" "Local only" "TRAMP workspace"))
+            (t
+             (cond ((and archive (agent-chat-archive-error archive))
+                    (blocked "Recording" "Archive write failed"))
+                   ((if archive (agent-chat-archive-recording archive) agent-chat-record-history)
+                    (available "Recording" "Enabled in this workspace"))
+                   (t (row "Recording" "Disabled" "Use ? H between turns")))
+             (cond ((agent-chat--action-available-p 'agent-chat-fork-to-agent)
+                    (available "Handoff" "Current workspace by default"))
+                   ((or agent-chat--handoff-pending (not (agent-chat--handoff-ready-p)))
+                    (blocked "Handoff" "Finish the turn, approvals, queue and any pending handoff"))
+                   (t (blocked "Handoff" "No other local agent can read handoffs")))))
+      (nreverse rows))))
+
+(defun agent-chat--capabilities-report ()
+  "Return a point-in-time report for the conversation in this buffer."
+  (let* ((session (or agent-chat--session (user-error "No ACP session")))
+         (client (agent-chat--session-client session))
+         (phase (agent-chat--session-phase session))
+         (agent (agent-chat--session-agent session))
+         (name (or (plist-get (alist-get agent agent-chat-agents) :name) (symbol-name agent))))
+    (concat
+     (propertize "Agent Chat capabilities" 'face 'bold)
+     (format "\n\n%s   |   %s   |   %s   |   %s\n\n"
+             (agent-chat--session-title-label name)
+             (cond ((map-elt client :codex-acp-state) "Emacs Codex")
+                   ((map-elt client :magent-local-control-plane) "Magent")
+                   ((map-elt client :acp-tramp-session) "TRAMP adapter")
+                   (t "ACP"))
+             (if (file-remote-p (agent-chat--session-cwd session)) "TRAMP" "Local")
+             (if (and (eq phase 'ready) (agent-chat--session-busy session)) "running" phase))
+     (if (and (eq phase 'ready) (agent-chat--live-p session))
+         (mapconcat
+          (pcase-lambda (`(,label ,status ,detail))
+            (format "%-22s %-16s %s" label
+                    (propertize status 'face (pcase status ("Available" 'success)
+                                               ("Blocked" 'warning) (_ 'shadow)))
+                    (agent-chat--session-title-label detail)))
+          (agent-chat--capability-rows session) "\n")
+       "No ready connection. Refresh after connecting to check negotiated capabilities.")
+     "\n\ng  Refresh     q  Close\n")))
+
+;;;###autoload
+(defun agent-chat-describe-capabilities ()
+  "Show this connection's capabilities and explain unavailable actions."
+  (interactive)
+  (agent-chat--with-conversation
+    (let ((owner (current-buffer))
+          (report (get-buffer-create "*Agent Chat Capabilities*")))
+      (with-current-buffer report
+        (special-mode)
+        (setq-local revert-buffer-function
+                    (lambda (&rest _)
+                      (let ((inhibit-read-only t)
+                            (text (if (buffer-live-p owner)
+                                      (with-current-buffer owner (agent-chat--capabilities-report))
+                                    "The source conversation has closed.\n")))
+                        (erase-buffer)
+                        (insert text)
+                        (goto-char (point-min))
+                        (set-buffer-modified-p nil))))
+        (funcall revert-buffer-function))
+      (pop-to-buffer report '((display-buffer-reuse-window display-buffer-in-side-window)
+                              (side . bottom) (window-height . 0.4))))))
+
 (transient-define-prefix agent-chat-help ()
   "Conversation actions for the current standalone ACP session."
   [["Conversation"
     ("RET" "Send / queue" agent-chat-submit)
     ("C" "Interrupt" agent-chat-interrupt)
+    ("k" "Stop one task" agent-chat-stop-task
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (agent-chat--stoppable-tasks agent-chat--session))))
     ("c" "Continue interrupted task" agent-chat-continue
      :inapt-if-not (lambda () (agent-chat--with-conversation
                                (agent-chat--continue-ready-p))))
@@ -6374,31 +7475,28 @@ Ignore a superseded selection, a closed session, or a newly started turn."
                      (agent-chat-prompt-suggestions--current))))
     ("$" "Insert skill" agent-chat-insert-skill
      :inapt-if-not (lambda () (agent-chat--with-conversation
-                               (seq-some (lambda (entry) (string-prefix-p "$" (car entry)))
-                                         (agent-chat--commands)))))
+                               (agent-chat--action-available-p 'agent-chat-insert-skill))))
     ("i" "Paste image" agent-chat-paste-image :inapt-if-not display-graphic-p)
     ("z" "Process details" agent-chat-toggle-details
      :inapt-if-not (lambda () (agent-chat--with-conversation
                                (and agent-chat--state
                                     (seq-some (lambda (entry)
-                                                (memq (plist-get entry :role) '(reasoning tool)))
+                                                (memq (plist-get entry :role) '(reasoning tool subagent)))
                                               (agent-chat--visible-history))))))]
    ["Sessions"
     ("n" "New conversation" agent-chat-new)
     ("f" "Fork conversation" agent-chat-fork
      :inapt-if-not (lambda () (agent-chat--with-conversation
-                               (let ((session agent-chat--session))
-                                 (and session (agent-chat--live-p session)
-                                      (agent-chat--fork-supported-p session)
-                                      (if (eq (agent-chat--session-phase session) 'ready)
-                                          (agent-chat--session-id session)
-                                        (agent-chat--retry-load-startup session)))))))
+                               (agent-chat--action-available-p 'agent-chat-fork))))
     ("F" "Fork to agent" agent-chat-fork-to-agent
      :inapt-if-not (lambda () (agent-chat--with-conversation
-                               (and (agent-chat--handoff-ready-p)
-                                    (not agent-chat--handoff-pending)))))
-    ("l" "Open saved / ID" agent-chat-load-session)
-    ("N" "Rename session" agent-chat-rename-session)
+                               (agent-chat--action-available-p 'agent-chat-fork-to-agent))))
+    ("l" "Open saved / ID" agent-chat-load-session
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (agent-chat--action-available-p 'agent-chat-load-session))))
+    ("N" "Rename session" agent-chat-rename-session
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (agent-chat--action-available-p 'agent-chat-rename-session))))
     ("w" "Change workspace" agent-chat-change-workspace
      :inapt-if-not (lambda () (agent-chat--with-conversation
                                (agent-chat--workspace-change-ready-p))))]
@@ -6413,7 +7511,10 @@ Ignore a superseded selection, a closed session, or a newly started turn."
                                (or (agent-chat--queue-ready-p t)
                                    (agent-chat--queue-steer-ready-p)))))]
    ["Settings / connection"
-    ("H" "Toggle history recording" agent-chat-toggle-history-recording)
+    ("D" "Describe capabilities" agent-chat-describe-capabilities)
+    ("H" "Toggle history recording" agent-chat-toggle-history-recording
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (agent-chat--action-available-p 'agent-chat-toggle-history-recording))))
     ("m" (lambda () (agent-chat--with-conversation
                       (truncate-string-to-width
                        (format "Model: %s" (or (agent-chat--model-label agent-chat--session) "N/A"))
@@ -6423,10 +7524,12 @@ Ignore a superseded selection, a closed session, or a newly started turn."
     ("o" "All settings" agent-chat-set-option :inapt-if-not agent-chat--help-setting-available-p)
     ("u" "Account quota" agent-chat-quota-show
      :inapt-if-not (lambda () (agent-chat--with-conversation
-                               (or agent-chat-quota--client agent-chat-quota--buckets))))
+                               (agent-chat--action-available-p 'agent-chat-quota-show))))
     ("r" (lambda () (agent-chat--with-conversation
                       (if (agent-chat--retry-load-startup agent-chat--session)
-                          "Retry same session" "Reconnect (new session)"))) agent-chat-reconnect)
+                          "Retry same session" "Reconnect (same session)"))) agent-chat-reconnect
+     :inapt-if-not (lambda () (agent-chat--with-conversation
+                               (agent-chat--reconnect-startup agent-chat--session))))
     ("a" "Authenticate" agent-chat-authenticate :if agent-chat--authentication-available-p)]
    ["Permissions"
     ("P" (lambda () (agent-chat--with-conversation

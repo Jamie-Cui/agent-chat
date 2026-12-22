@@ -9,6 +9,7 @@
 ;;; Code:
 (require 'cl-lib)
 (require 'json)
+(require 'seq)
 (require 'subr-x)
 
 (defcustom agent-chat-record-history t
@@ -16,7 +17,7 @@
   :type 'boolean :group 'agent-chat)
 
 (cl-defstruct (agent-chat-archive (:constructor agent-chat-archive--create))
-  directory recording pending parent delivered replay gaps dirty error)
+  directory recording pending parent delivered replay gaps dirty error visits)
 
 (defvar agent-chat-archive--image-directories (make-hash-table :test #'eq :weakness 'key)
   "Recorded image origins keyed by archive, including archives kept on reload.")
@@ -85,6 +86,7 @@
       (recording . ,(if (agent-chat-archive-recording archive) t :false))
       (parent . ,(or (agent-chat-archive-parent archive) :null))
       (delivered . ,(if (agent-chat-archive-delivered archive) t :false))
+      (visits . ,(vconcat (agent-chat-archive-visits archive)))
       (imageDirectories . ,(vconcat
                              (mapcar (lambda (entry) (vector (car entry) (or (cdr entry) :null)))
                                      (agent-chat-archive-image-directories archive))))
@@ -143,7 +145,7 @@ Use PREFIX and SUFFIX for its name and CODING when supplied."
 
 (defun agent-chat-archive-open (cwd agent scope id origin)
   "Open the local archive for CWD, AGENT, SCOPE and ID.
-ORIGIN is `new', `load' or `resume'.  Return nil for remote workspaces."
+ORIGIN is `new', `load', `resume' or `move'.  Return nil for remote workspaces."
   (unless (file-remote-p cwd)
     (let* ((key (secure-hash 'sha256 (prin1-to-string (list agent scope id))))
            (archive (agent-chat-archive--create
@@ -158,6 +160,7 @@ ORIGIN is `new', `load' or `resume'.  Return nil for remote workspaces."
             (setf (agent-chat-archive-recording archive) (eq (alist-get 'recording state) t)
                   (agent-chat-archive-parent archive) (alist-get 'parent state)
                   (agent-chat-archive-delivered archive) (eq (alist-get 'delivered state) t)
+                  (agent-chat-archive-visits archive) (append (alist-get 'visits state) nil)
                   (agent-chat-archive-gaps archive) (append (alist-get 'gaps state) nil))
             (when (vectorp image-directories)
               (puthash archive
@@ -174,7 +177,7 @@ ORIGIN is `new', `load' or `resume'.  Return nil for remote workspaces."
             (when (memq origin '(load resume))
               (agent-chat-archive--gap archive "Reopened; intervening history may be unavailable")))
         (cond
-         ((not (agent-chat-archive-recording archive)) nil)
+         ((or (eq origin 'move) (not (agent-chat-archive-recording archive))) nil)
          ((eq origin 'resume)
           (agent-chat-archive--gap archive "History before resume is unavailable"))
          ((eq origin 'load)
@@ -183,9 +186,57 @@ ORIGIN is `new', `load' or `resume'.  Return nil for remote workspaces."
          (t (agent-chat-archive--event archive "coverage" "Recording starts at session creation"))))
       archive)))
 
-(defun agent-chat-archive--event (archive kind payload)
-  "Queue an event of KIND and PAYLOAD for ARCHIVE."
+(defun agent-chat-archive-undelivered-handoff (archive)
+  "Return ARCHIVE's handoff manifest while it awaits the first prompt."
+  (and archive (not (agent-chat-archive-delivered archive)) (agent-chat-archive-parent archive)))
+
+(defun agent-chat-archive--cwd (archive)
+  "Return the canonical local workspace containing ARCHIVE."
+  (expand-file-name "../../" (agent-chat-archive-directory archive)))
+
+(defun agent-chat-archive--visit (archive)
+  "Freeze the batch names added during the current visit to ARCHIVE.
+Never enumerate a previous workspace.  On returning to the same archive
+its older batches already have a position in the conversation."
+  (let ((seen (make-hash-table :test #'equal))
+        (parent (agent-chat-archive-parent archive)))
+    (dolist (visit (agent-chat-archive-visits archive))
+      (seq-doseq (file (alist-get 'batches visit)) (puthash file t seen))
+      (when (equal (alist-get 'parent visit) parent) (setq parent nil)))
+    `((workspace . ,(agent-chat-archive--cwd archive))
+      (batches . ,(vconcat (seq-remove (lambda (file) (gethash file seen))
+                                      (agent-chat-archive--batches archive))))
+      (gaps . ,(length (agent-chat-archive-gaps archive)))
+      ,@(when parent (list (cons 'parent parent))))))
+
+(defun agent-chat-archive--timeline (archive)
+  "Return ARCHIVE's known visits in conversation order, including this one."
+  (append (agent-chat-archive-visits archive) (list (agent-chat-archive--visit archive))))
+
+(defun agent-chat-archive-for-workspace (old cwd agent scope id)
+  "Prepare an independent archive for CWD before moving AGENT, SCOPE and ID.
+Commit OLD's pending writes first.  Do not create files in the destination
+until the backend has accepted the move.  Preserve the recording preference."
+  (when old
+    (when (agent-chat-archive-undelivered-handoff old)
+      (user-error "Send the pending handoff before changing workspace"))
+    (agent-chat-archive-flush old)
+    (when-let* ((archive (agent-chat-archive-open cwd agent scope id 'move)))
+      (when (agent-chat-archive-undelivered-handoff archive)
+        (user-error "The destination already has a pending handoff"))
+      (setf (agent-chat-archive-visits archive) (agent-chat-archive--timeline old)
+            (agent-chat-archive-recording archive) (agent-chat-archive-recording old)
+            (agent-chat-archive-dirty archive) t)
+      (if (agent-chat-archive-recording archive)
+          (agent-chat-archive--event archive "coverage" "Workspace changed")
+        (agent-chat-archive--gap archive "Recording paused"))
+      archive)))
+
+(defun agent-chat-archive--event (archive kind payload &optional sent-at)
+  "Queue an event of KIND and PAYLOAD for ARCHIVE.
+Keep SENT-AT when a prompt is recorded only after acknowledgement."
   (push `((time . ,(format-time-string "%FT%T.%3NZ" nil t))
+          ,@(when sent-at `((sentAt . ,(format-time-string "%FT%T.%3NZ" sent-at t))))
           (kind . ,kind) (payload . ,payload))
         (agent-chat-archive-pending archive)))
 
@@ -196,10 +247,10 @@ ORIGIN is `new', `load' or `resume'.  Return nil for remote workspaces."
   (setf (agent-chat-archive-dirty archive) t)
   (agent-chat-archive--event archive "coverage" reason))
 
-(defun agent-chat-archive-record (archive kind payload)
-  "Record KIND and a copy of PAYLOAD when ARCHIVE has recording enabled."
+(defun agent-chat-archive-record (archive kind payload &optional sent-at)
+  "Record KIND, a copy of PAYLOAD and optional SENT-AT in active ARCHIVE."
   (when (and archive (agent-chat-archive-recording archive))
-    (agent-chat-archive--event archive kind (copy-tree payload t))))
+    (agent-chat-archive--event archive kind (copy-tree payload t) sent-at)))
 
 (defun agent-chat-archive-record-image-directory (archive key directory)
   "Remember the origin DIRECTORY of message KEY for a later replay."
@@ -282,14 +333,16 @@ ORIGIN is `new', `load' or `resume'.  Return nil for remote workspaces."
   (mapcan (lambda (manifest) (append (alist-get 'batches manifest) nil))
           (agent-chat-archive--handoff-manifests file cwd)))
 
-(defun agent-chat-archive--read-lines (file cwd)
-  "Read JSON lines from the validated archive FILE inside CWD."
+(defun agent-chat-archive--read-lines (file cwd &optional pattern)
+  "Read JSON lines from validated FILE inside CWD, optionally matching PATTERN."
   (agent-chat-archive--check-path file cwd)
   (with-temp-buffer
     (insert-file-contents file)
     (let (records)
       (while (not (eobp))
-        (unless (eolp)
+        (when (and (not (eolp))
+                   (or (not pattern)
+                       (save-excursion (re-search-forward pattern (line-end-position) t))))
           (push (json-parse-string (buffer-substring-no-properties (point) (line-end-position))
                                    :object-type 'alist :null-object nil)
                 records))
@@ -299,6 +352,17 @@ ORIGIN is `new', `load' or `resume'.  Return nil for remote workspaces."
 (defun agent-chat-archive-read-batch (file cwd)
   "Read the recorded events in handoff batch FILE inside CWD."
   (agent-chat-archive--read-lines file cwd))
+
+(defun agent-chat-archive-prompt-events (archive cwd)
+  "Return dispatch records for ARCHIVE in CWD, in order.
+Skip decoding unrelated output and replay notifications."
+  (let (prompts)
+    (dolist (file (agent-chat-archive--batches archive))
+      (dolist (event (agent-chat-archive--read-lines
+                      file cwd (rx (or "\"user prompt\"" "\"steered prompt\""))))
+        (when (member (alist-get 'kind event) '("user prompt" "steered prompt"))
+          (push event prompts))))
+    (nreverse prompts)))
 
 (defun agent-chat-archive-display-payload (value cwd &optional reference-only)
   "Restore VALUE's archived text in CWD for the message view.
@@ -318,34 +382,157 @@ With REFERENCE-ONLY, leave long tool output on disk and show its path."
               value)))
    (t value)))
 
-(defun agent-chat-archive-coverage (archive)
-  "Summarize the readable coverage of ARCHIVE before starting a handoff."
+(defun agent-chat-archive-workspaces (archive)
+  "Group ARCHIVE's recorded batch counts and gaps by workspace.
+Use only the local index.  Do not probe other directories for the picker."
+  (let (rows)
+    (dolist (visit (agent-chat-archive--timeline archive) (nreverse rows))
+      (let* ((cwd (alist-get 'workspace visit))
+             (row (assoc cwd rows)))
+        (unless (and (stringp cwd) (string-prefix-p "/" cwd) (not (file-remote-p cwd)))
+          (signal 'file-error '("Invalid local workspace in archive")))
+        (unless row
+          (setq row (list cwd :batches 0 :gaps 0 :parent nil))
+          (push row rows))
+        (cl-incf (plist-get (cdr row) :batches) (length (alist-get 'batches visit)))
+        (setf (plist-get (cdr row) :gaps)
+              (max (plist-get (cdr row) :gaps) (alist-get 'gaps visit)))
+        (when (alist-get 'parent visit) (setf (plist-get (cdr row) :parent) t))))))
+
+(defun agent-chat-archive-workspace-label (row)
+  "Describe one workspace ROW in a handoff picker."
+  (let ((print-escape-newlines t)
+        (count (plist-get (cdr row) :batches)))
+    (format "%S (%d %s%s%s)" (car row) count (if (= count 1) "batch" "batches")
+            (if (plist-get (cdr row) :parent) ", inherited history" "")
+            (if (> (plist-get (cdr row) :gaps) 0) ", gaps" ""))))
+
+(defun agent-chat-archive-coverage (archive &optional extra)
+  "Summarize ARCHIVE's current workspace and explicitly selected EXTRA roots."
   (when archive
     (agent-chat-archive-flush archive)
-    (let ((batches (agent-chat-archive--batches archive))
-          (gaps (agent-chat-archive-gaps archive)))
-      (concat (if batches
-                  (format "%d saved batch(es), %s through %s"
-                          (length batches)
-                          (format-time-string "%F %R" (file-attribute-modification-time
-                                                        (file-attributes (car batches))))
-                          (format-time-string "%F %R" (file-attribute-modification-time
-                                                        (file-attributes (car (last batches))))))
-                "No local messages recorded")
-              (if (agent-chat-archive-parent archive) "; includes an earlier handoff" "")
-              (if (agent-chat-archive-recording archive) "" "; recording is off")
-              (if gaps (format "; %d gap marker(s), latest %s" (length gaps) (car gaps)) "")))))
+    (if (agent-chat-archive-visits archive)
+        (let* ((rows (agent-chat-archive-workspaces archive))
+               (selected (cons (agent-chat-archive--cwd archive) extra))
+               (included (seq-filter (lambda (row) (member (car row) selected)) rows))
+               (omitted (- (length rows) (length included))))
+          (format "Included %s%s%s"
+                  (mapconcat #'agent-chat-archive-workspace-label included ", ")
+                  (cond ((zerop omitted) "")
+                        ((= 1 omitted) ". Omitted 1 other workspace")
+                        (t (format ". Omitted %d other workspaces" omitted)))
+                  (if (agent-chat-archive-recording archive) "" ". Recording is off")))
+      (let ((batches (agent-chat-archive--batches archive))
+            (gaps (agent-chat-archive-gaps archive)))
+        (concat (if batches
+                    (format "%d saved batch(es), %s through %s"
+                            (length batches)
+                            (format-time-string "%F %R" (file-attribute-modification-time
+                                                          (file-attributes (car batches))))
+                            (format-time-string "%F %R" (file-attribute-modification-time
+                                                          (file-attributes (car (last batches))))))
+                  "No local messages recorded")
+                (if (agent-chat-archive-parent archive) ". Includes an earlier handoff" "")
+                (if (agent-chat-archive-recording archive) "" ". Recording is off")
+                (if gaps (format ". %d gap marker(s), latest %s" (length gaps) (car gaps)) ""))))))
 
-(defun agent-chat-archive-snapshot (archive cwd coverage)
-  "Freeze ARCHIVE's current history for CWD with a COVERAGE description."
+(defun agent-chat-archive--export-batch (file cwd imports payloads)
+  "Validate FILE in CWD and collect its referenced files in PAYLOADS.
+For a foreign batch, copy only referenced content into IMPORTS and rewrite
+the structured references.  Never extend the receiving agent's file roots."
+  (agent-chat-archive--check-path file cwd)
+  (unless (string-match-p "\\`events-[[:digit:]]+-[^/]+\\.jsonl\\'" (file-name-nondirectory file))
+    (signal 'file-error (list "Invalid archived batch" file)))
+  (cl-labels
+      ((payload (path)
+         (agent-chat-archive--check-path path cwd)
+         (unless (and (equal (file-name-directory file) (file-name-directory path))
+                      (string-match-p "\\`\\(?:text\\|attachment\\)-[[:xdigit:]]\\{64\\}\\.[a-z0-9]+\\'"
+                                      (file-name-nondirectory path)))
+           (signal 'file-error (list "Invalid archived payload" path)))
+         (or (gethash path payloads)
+             (puthash path
+                      (if (not imports) path
+                        (with-temp-buffer
+                          (set-buffer-multibyte nil)
+                          (insert-file-contents-literally path)
+                          (agent-chat-archive--payload-file
+                           imports (if (string-prefix-p "text-" (file-name-nondirectory path))
+                                       "text-" "attachment-")
+                           (file-name-extension path t) (buffer-string) 'no-conversion)))
+                      payloads)))
+       (rewrite (value)
+         (cond
+          ((vectorp value) (mapc #'rewrite value))
+          ((hash-table-p value)
+           (maphash (lambda (key item)
+                      (if (or (and (equal key "dataFile")
+                                   (member (gethash "type" value) '("image" "audio")))
+                              (and (equal key "textFile")
+                                   (equal (gethash "format" value)
+                                          "Concatenate the decoded JSON strings in line order")))
+                          (puthash key (payload item) value)
+                        (rewrite item)))
+                    value)))))
+    (with-temp-buffer
+      (insert-file-contents file)
+      (while (re-search-forward "\"\\(?:text\\|data\\)File\"" nil t)
+        (let* ((begin (line-beginning-position)) (end (line-end-position))
+               (event (json-parse-string (buffer-substring-no-properties begin end))))
+          (rewrite event)
+          (when imports
+            (delete-region begin end)
+            (insert (json-serialize event)))
+          (forward-line 1)))
+      (if imports
+          (agent-chat-archive--payload-file imports "events-0-" ".jsonl" (buffer-string))
+        file))))
+
+(defun agent-chat-archive--export-visits (archive extra)
+  "Collect ARCHIVE's ordered batches from its workspace and EXTRA roots.
+Flatten inherited manifests in place, deduplicating by the original path.
+Imported files are outside the live batch list, so later handoffs must
+select the same workspaces again to include their data."
+  (let* ((local (agent-chat-archive--cwd archive))
+         (seen (make-hash-table :test #'equal))
+         (payloads (make-hash-table :test #'equal))
+         (directory (expand-file-name "imports" (agent-chat-archive-directory archive)))
+         (imports (agent-chat-archive--create :directory (file-name-as-directory directory)))
+         batches)
+    (dolist (visit (agent-chat-archive--timeline archive))
+      (let* ((cwd (alist-get 'workspace visit))
+             (foreign (not (equal cwd local)))
+             (parent (alist-get 'parent visit)))
+        (when (or (not foreign) (member cwd extra))
+          (when foreign
+            (unless (and (stringp cwd) (string-prefix-p "/" cwd) (not (file-remote-p cwd))
+                         (equal (file-name-as-directory (file-truename cwd)) cwd))
+              (signal 'file-error (list "Invalid or moved workspace" cwd)))
+            (agent-chat-archive--private-directory directory))
+          (dolist (file (append (when parent (agent-chat-archive-handoff-batches parent cwd))
+                                (alist-get 'batches visit) nil))
+            (unless (gethash file seen)
+              (push (agent-chat-archive--export-batch file cwd (and foreign imports) payloads)
+                    batches)
+              (puthash file t seen))))))
+    (list (vconcat (nreverse batches))
+          (vconcat (sort (delete-dups (hash-table-values payloads)) #'string<)))))
+
+(defun agent-chat-archive-snapshot (archive cwd coverage &optional extra)
+  "Freeze ARCHIVE in CWD with COVERAGE, optionally including EXTRA workspaces."
+  (agent-chat-archive-flush archive)
   (agent-chat-archive--ensure archive)
-  (let* ((data (json-serialize
+  (let* ((merged (and (agent-chat-archive-visits archive)
+                      (agent-chat-archive--export-visits archive extra)))
+         (data (json-serialize
                 `((version . 1) (coverage . ,coverage)
                   (gaps . ,(vconcat (agent-chat-archive-gaps archive)))
-                  (batches . ,(vconcat (agent-chat-archive--batches archive)))
-                  (payloadFiles . ,(vconcat (directory-files (agent-chat-archive-directory archive) t
-                                                             "\\`\\(?:text\\|attachment\\)-[[:xdigit:]]+\\.")))
-                  (parent . ,(or (agent-chat-archive-parent archive) :null)))))
+                  (batches . ,(or (car merged) (vconcat (agent-chat-archive--batches archive))))
+                  (payloadFiles . ,(or (cadr merged)
+                                       (vconcat (directory-files
+                                                 (agent-chat-archive-directory archive) t
+                                                 "\\`\\(?:text\\|attachment\\)-[[:xdigit:]]+\\."))))
+                  (parent . ,(or (and (not merged) (agent-chat-archive-parent archive)) :null)))))
          (file (expand-file-name (concat "handoff-" (secure-hash 'sha256 data) ".json")
                                  (agent-chat-archive-directory archive))))
     (unless (file-exists-p file)

@@ -18,17 +18,15 @@
 (defvar agent-chat--session)
 (defvar agent-chat--queue)
 (declare-function agent-chat--live-p "agent-chat" (session))
-(declare-function agent-chat--session-agent "agent-chat" (session))
+(declare-function agent-chat--capability "agent-chat" (session feature))
 (declare-function agent-chat--session-buffer "agent-chat" (session))
 (declare-function agent-chat--session-busy "agent-chat" (session))
 (declare-function agent-chat--session-client "agent-chat" (session))
 (declare-function agent-chat--session-id "agent-chat" (session))
 (declare-function agent-chat--session-phase "agent-chat" (session))
-(declare-function codex-acp-request-prompt-suggestion "codex-acp"
-                  (client session-id turn-id success failure))
 
 (defcustom agent-chat-prompt-suggestions nil
-  "Whether to predict a follow-up for empty Emacs Codex drafts.
+  "Whether to predict a follow-up for empty drafts on supported clients.
 Each eligible turn can incur an extra model request.  A suggestion can
 be inserted with `agent-chat-insert-prompt-suggestion'."
   :type 'boolean
@@ -82,24 +80,25 @@ be inserted with `agent-chat-insert-prompt-suggestion'."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (when (eq request agent-chat-prompt-suggestions--pending)
-        (if (not (agent-chat-prompt-suggestions--eligible-p session))
-            (setq agent-chat-prompt-suggestions--pending nil)
-          (let ((cancel (codex-acp-request-prompt-suggestion
-                         (agent-chat--session-client session) (agent-chat--session-id session) turn-id
-                         (lambda (text)
-                           (agent-chat-prompt-suggestions--receive buffer session request text))
-                         (lambda (_error)
-                           (agent-chat-prompt-suggestions--receive buffer session request nil)))))
-            (when (eq request agent-chat-prompt-suggestions--pending)
-              (if cancel (setcdr request cancel)
-                (setq agent-chat-prompt-suggestions--pending nil)))))))))
+        (if-let* (((agent-chat-prompt-suggestions--eligible-p session))
+                  (suggest (agent-chat--capability session 'suggest)))
+            (let ((cancel (funcall suggest
+                                   (agent-chat--session-client session)
+                                   (agent-chat--session-id session) turn-id
+                                   (lambda (text)
+                                     (agent-chat-prompt-suggestions--receive buffer session request text))
+                                   (lambda (_error)
+                                     (agent-chat-prompt-suggestions--receive buffer session request nil)))))
+              (when (eq request agent-chat-prompt-suggestions--pending)
+                (if cancel (setcdr request cancel)
+                  (setq agent-chat-prompt-suggestions--pending nil))))
+          (setq agent-chat-prompt-suggestions--pending nil))))))
 
 (defun agent-chat-prompt-suggestions--schedule (session turn-id)
   "Consider predicting a follow-up after SESSION completes TURN-ID."
   (when (and agent-chat-prompt-suggestions
-             (eq (agent-chat--session-agent session) 'codex)
+             (agent-chat--capability session 'suggest)
              (stringp turn-id)
-             (fboundp 'codex-acp-request-prompt-suggestion)
              (not agent-chat-prompt-suggestions--pending)
              (not agent-chat--queue))
     ;; The submission command may still need to clear its just-sent draft.

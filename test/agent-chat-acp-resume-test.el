@@ -196,6 +196,111 @@
        (should (equal (reverse methods)
                       '("session/resume" "initialize" "session/resume" "initialize" "session/resume")))))))
 
+(ert-deftest agent-chat-reconnect-disconnected-restores-same-id ()
+  (dolist (method '("session/load" "session/resume"))
+    (agent-chat--with-test-session
+     (let ((caps (if (equal method "session/load") '((loadSession . t))
+                   '((sessionCapabilities . ((resume . nil))))))
+           (fail t) calls)
+       (setf (agent-chat--session-startup session) '(:action new))
+       (setq agent-chat--client-maker-override
+             (lambda (owner) (acp-make-client :context-buffer owner :command "test-agent")))
+       (insert "My draft")
+       (agent-chat--append agent-chat--state 'assistant "Local history")
+       (agent-chat--process-exited session 'signal 9)
+       (should (eq (agent-chat--session-phase session) 'disconnected))
+       (should (string-match-p "reconnect to the same session"
+                               (error-message-string (should-error (agent-chat-submit)
+                                                                   :type 'user-error))))
+       (cl-letf (((symbol-function 'acp-shutdown) #'ignore)
+                 ((symbol-function 'acp-send-request)
+                  (lambda (&rest args)
+                    (let* ((request (plist-get args :request))
+                           (rpc (map-elt request :method))
+                           (success (plist-get args :on-success)))
+                      (push rpc calls)
+                      (cond
+                       ((equal rpc "initialize")
+                        (funcall success `((protocolVersion . 1) (agentCapabilities . ,caps))))
+                       ((equal rpc method)
+                        (should (equal (map-nested-elt request '(:params sessionId)) "test"))
+                        (when (equal rpc "session/load")
+                          (agent-chat--test-update agent-chat--session "agent_message_chunk"
+                                                   '(content (type . "text") (text . "Saved history"))))
+                        (if fail
+                            (funcall (plist-get args :on-failure) '((message . "Busy")))
+                          (funcall success '((sessionId . "test")))))
+                       (t (ert-fail rpc)))))))
+         (agent-chat-reconnect)
+         (should (eq (agent-chat--session-phase agent-chat--session) 'failed))
+         (should (equal (mapcar (lambda (entry) (plist-get entry :text))
+                                (agent-chat--state-history agent-chat--state))
+                        '("Local history" "Agent process exited (signal 9)" "Busy")))
+         (setq fail nil)
+         (agent-chat-reconnect)
+         (should (equal (reverse calls) (list "initialize" method "initialize" method)))
+         (should (eq (agent-chat--session-phase agent-chat--session) 'ready))
+         (should (equal (agent-chat--session-id agent-chat--session) "test"))
+         (should (equal (buffer-string) "My draft"))
+         (let ((history (agent-chat--state-history agent-chat--state)))
+           (if (equal method "session/load")
+               (should (equal (mapcar (lambda (entry) (plist-get entry :text)) history)
+                              '("Saved history")))
+             (should (equal (plist-get (car history) :text) "Local history")))))))))
+
+(ert-deftest agent-chat-reconnect-keeps-live-session-without-restore-or-id ()
+  (agent-chat--with-test-session
+   (dolist (id '("test" nil ""))
+     (setf (agent-chat--session-id session) id
+           (agent-chat--session-capabilities session) (unless (equal id "test") '((loadSession . t))))
+     (insert "/reconnect")
+     (should-error (agent-chat-submit) :type 'user-error)
+     (should (equal (buffer-string) "/reconnect"))
+     (should (eq agent-chat--session session))
+     (should-not (agent-chat--session-stopped session))
+     (erase-buffer))))
+
+(ert-deftest agent-chat-reconnect-pending-load-survives-process-exit ()
+  (agent-chat--with-test-session
+   (setf (agent-chat--session-id session) nil
+         (agent-chat--session-phase session) 'disconnected
+         (agent-chat--session-startup session) '(:action load :id "saved" :reconnect t))
+   (should (equal (agent-chat--reconnect-startup session)
+                  (agent-chat--session-startup session)))
+   (setf (agent-chat--session-startup session) '(:action fork :id "parent"))
+   (should-error (agent-chat-reconnect) :type 'user-error)))
+
+(ert-deftest agent-chat-reconnect-menu-on-disconnected-session ()
+  (agent-chat-native-with-view
+    (let ((session (agent-chat-conversation-test-session owner)))
+      (setf (agent-chat--session-phase session) 'disconnected)
+      (select-window history)
+      (agent-chat-menu-test-with-menu
+        (should-not (oref (agent-chat-menu-test-suffix "r") inapt))
+        (transient--show)
+        (with-current-buffer transient--buffer-name
+          (should (string-search "Reconnect (same session)" (buffer-string)))))
+      (setf (agent-chat--session-id session) nil)
+      (agent-chat-menu-test-with-menu
+        (should (oref (agent-chat-menu-test-suffix "r") inapt))))))
+
+(ert-deftest agent-chat-reconnect-login-retries-load ()
+  (agent-chat--with-test-session
+   (setf (agent-chat--session-id session) nil
+         (agent-chat--session-phase session) 'failed
+         (agent-chat--session-capabilities session) '((loadSession . t))
+         (agent-chat--session-auth-methods session) [((id . "login") (name . "Login"))]
+         (agent-chat--session-startup session) '(:action load :id "saved" :reconnect t))
+   (let (calls)
+     (cl-letf (((symbol-function 'completing-read) (lambda (_ choices &rest _) (caar choices)))
+               ((symbol-function 'agent-chat--request)
+                (lambda (_session request success &rest _)
+                  (push (map-elt request :method) calls)
+                  (funcall success nil))))
+       (agent-chat-authenticate)
+       (should (equal (reverse calls) '("authenticate" "session/load")))
+       (should (equal (agent-chat--session-id session) "saved"))))))
+
 (ert-deftest agent-chat-acp-resume-does-not-enable-fork ()
   (dolist (case '((((sessionCapabilities . ((resume . nil) (fork . nil)))) nil)
                   (((loadSession . :false) (sessionCapabilities . ((resume . nil) (fork . nil)))) nil)

@@ -29,7 +29,7 @@
 ;; Show live Agent Chat conversations as (A3 ⠋2 ? !).  A counts all composer
 ;; buffers.  The spinner marks busy sessions, ? marks sessions waiting for input,
 ;; and ! marks failed or disconnected sessions.  Status counts of one are
-;; omitted.  Hover for titles and full statuses.
+;; omitted.
 ;; Cache counts outside redisplay.  The spinner formats cached counts.
 
 ;;; Code:
@@ -67,7 +67,7 @@
 (defvar agent-chat-mode-line--spinner-timer nil)
 (defvar agent-chat-mode-line--installed nil)
 (defvar agent-chat-mode-line--entry nil
-  "Cached [total running waiting failed tooltip render] for all composers.")
+  "Cached [total running waiting failed background render] counts and UI.")
 (defvar agent-chat-mode-line-mode)
 
 (defvar agent-chat-mode-line--mode-line
@@ -108,8 +108,11 @@
                        (concat symbol (agent-chat-mode-line--count-suffix (aref entry index)))
                        'face face)
                       parts))
-    (propertize (string-join (nreverse parts) " ")
-                'help-echo (aref entry 4))))
+    (when (> (aref entry 4) 0)
+      (push (propertize (format "BG%d" (aref entry 4))
+                        'face 'agent-chat-mode-line-active-face)
+            parts))
+    (string-join (nreverse parts) " ")))
 
 (defun agent-chat-mode-line--spinner-tick ()
   "Advance the cached activity indicator."
@@ -129,7 +132,7 @@
 
 (defun agent-chat-mode-line--collect (excluded-buffer)
   "Count all composer buffers except EXCLUDED-BUFFER."
-  (let ((entry (vector 0 0 0 0 nil nil)))
+  (let ((entry (vector 0 0 0 0 0 nil)))
     (dolist (buffer (buffer-list))
       (when (and (buffer-live-p buffer) (not (eq buffer excluded-buffer)))
         (with-current-buffer buffer
@@ -138,14 +141,10 @@
             (let* ((status (agent-chat-mode-line--status))
                    (index (pcase status ('running 1) ('waiting 2) ('failed 3))))
               (cl-incf (aref entry 0))
-              (when index (cl-incf (aref entry index)))
-              (push (format "%s — %s — %s"
-                            (agent-chat--conversation-status t)
-                            (agent-chat--session-title-label
-                             (and agent-chat--session (agent-chat--session-title agent-chat--session)))
-                            (buffer-name))
-                    (aref entry 4)))))))
-    (aset entry 4 (when (aref entry 4) (string-join (nreverse (aref entry 4)) "\n")))
+              (when-let* ((tasks (agent-chat--background-tasks agent-chat--session))
+                          ((vectorp tasks)))
+                (cl-incf (aref entry 4) (length tasks)))
+              (when index (cl-incf (aref entry index))))))))
     entry))
 
 (defun agent-chat-mode-line--refresh (&optional excluded-buffer)
@@ -178,12 +177,11 @@
 
 (defun agent-chat-mode-line--render ()
   "Return the cached global activity indicator."
-  (let* ((entry agent-chat-mode-line--entry)
-         (activity (if entry
-                       (aref entry 5)
-                     (propertize "A0" 'face 'agent-chat-mode-line-label-face))))
-    (propertize (concat " (" activity ") ")
-                'help-echo (and entry (aref entry 4)))))
+  (concat " ("
+          (if agent-chat-mode-line--entry
+              (aref agent-chat-mode-line--entry 5)
+            (propertize "A0" 'face 'agent-chat-mode-line-label-face))
+          ") "))
 
 (defun agent-chat-mode-line--enable ()
   "Install global activity tracking and the mode-line construct."
@@ -220,6 +218,10 @@
   (if agent-chat-mode-line-mode
       (agent-chat-mode-line--enable)
     (agent-chat-mode-line--disable)))
+
+;; Rebuild cached text and counts when reloading an enabled indicator.
+(when agent-chat-mode-line--installed
+  (agent-chat-mode-line--refresh))
 
 (provide 'agent-chat-mode-line)
 ;;; agent-chat-mode-line.el ends here

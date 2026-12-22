@@ -48,6 +48,36 @@
                           (format "Message %03d with stable text and a second sentence." i)))
     (agent-chat--publish)))
 
+(ert-deftest agent-chat-new-reuses-current-view-unless-disabled ()
+  (dolist (side '(prompt history other))
+    (agent-chat-native-with-view
+      (let* ((other (get-buffer-window source))
+             (display-buffer-alist
+              `(((derived-mode . agent-chat-mode)
+                 ,(lambda (buffer _alist) (set-window-buffer other buffer) other))))
+             created)
+        (setq agent-chat--session
+              (agent-chat--session-create :buffer owner :agent 'codex :cwd default-directory))
+        (select-window (if (eq side 'history) history prompt))
+        (unwind-protect
+            (cl-letf (((symbol-function 'agent-chat--begin-connection) #'ignore))
+              (setq created
+                    (if (eq side 'other)
+                        (let ((agent-chat-new-same-window nil)) (agent-chat-new))
+                      (call-interactively (key-binding (kbd "C-c C-n")))))
+              (should-not (eq created owner))
+              (should (eq (current-buffer) created))
+              (if (eq side 'other)
+                  (progn
+                    (should (eq (selected-window) other))
+                    (should (eq (window-buffer prompt) owner))
+                    (should (eq (window-buffer history) messages)))
+                (should (eq (selected-window) prompt))
+                (should (eq (agent-chat-owner (window-buffer history)) created))
+                (should (eq (window-buffer other) source))
+                (should (= 3 (length (window-list))))))
+          (when (buffer-live-p created) (kill-buffer created)))))))
+
 (ert-deftest agent-chat-native-queue-edit-click-focuses-prompt ()
   (agent-chat-native-with-view
     (let ((entry (list :draft "Queued message"))
@@ -300,6 +330,76 @@
       (should (equal (consult-agent-chat-buffer--live-buffers) (list owner))))
     (kill-buffer owner)
     (should-not (buffer-live-p messages))))
+
+(ert-deftest agent-chat-native-tool-status-edits-only-activity ()
+  (agent-chat-native-with-view
+    (let* ((state agent-chat--state)
+           (token (make-symbol "request"))
+           (replace (symbol-function 'replace-region-contents))
+           edits)
+      (setq agent-chat-process-groups-expand-by-default t)
+      (setf (agent-chat--state-token state) token
+            (agent-chat--state-status state) 'running)
+      (agent-chat--append state 'assistant "Before")
+      (agent-chat--event state token '(:type tool :id "cmd" :text "Running" :status "in_progress"))
+      (agent-chat--append state 'assistant "Reading here")
+      (agent-chat--publish)
+      (select-window history)
+      (goto-char (point-min))
+      (search-forward "Reading")
+      (setq agent-chat--history-follow nil)
+      (let ((beg (text-property-any (point-min) (point-max) 'agent-chat-group 1))
+            (end (1- (text-property-any (point-min) (point-max) 'agent-chat-block-start 2))))
+        (cl-letf (((symbol-function 'replace-region-contents)
+                   (lambda (start stop &rest args)
+                     (when (eq (current-buffer) messages) (push (cons start stop) edits))
+                     (apply replace start stop args))))
+          (agent-chat--event state token '(:type tool :id "cmd" :text "Failed" :status "failed"))
+          (should (equal edits (list (cons beg end))))
+          ;; Hidden output alone does not change the visible group.
+          (agent-chat--event state token '(:type tool :id "cmd" :text "Failed" :status "failed"
+                                                :detail "More output"))
+          (should (= 1 (length edits))))
+        (should (looking-at-p " here"))
+        (should (string-search "1 failed" (buffer-string)))
+        (should (equal-including-properties
+                 (buffer-string)
+                 (with-current-buffer owner
+                   (agent-chat--reading-text (agent-chat--history-text history)))))))))
+
+(ert-deftest agent-chat-native-deferred-edits-use-last-displayed-blocks ()
+  (agent-chat-native-with-view
+    (let ((state agent-chat--state))
+      (agent-chat--append state 'assistant "[Label](https://example.com/old)")
+      (agent-chat--append state 'assistant "Original")
+      (agent-chat--publish)
+      (select-window history)
+      (goto-char (point-min))
+      (set-mark (point))
+      (search-forward "Label")
+      (setq-local mark-active t transient-mark-mode t)
+      (should (use-region-p))
+      (with-current-buffer owner
+        ;; Same label, new control.  The second refresh must retain that edit.
+        (setf (plist-get (car (agent-chat--state-history state)) :text)
+              "[Label](https://example.com/new)")
+        (agent-chat--publish)
+        (agent-chat--append state 'assistant "Appended")
+        (agent-chat--publish))
+      (should (equal (get-text-property (1- (point)) 'agent-chat-link) "https://example.com/old"))
+      (should-not (string-search "Appended" (buffer-string)))
+      (deactivate-mark)
+      (agent-chat--history-post-command)
+      (should (equal (get-text-property (1- (point)) 'agent-chat-link) "https://example.com/new"))
+      (should (string-search "Appended" (buffer-string)))
+      ;; Removing the tail should also remove its separator.
+      (with-current-buffer owner
+        (setf (agent-chat--state-history state) (butlast (agent-chat--state-history state)))
+        (agent-chat--publish))
+      (should (equal-including-properties
+               (buffer-string)
+               (with-current-buffer owner
+                 (agent-chat--reading-text (agent-chat--history-text history))))))))
 
 (ert-deftest agent-chat-native-idle-redraw-keeps-message-text ()
   (agent-chat-native-with-view

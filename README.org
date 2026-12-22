@@ -36,6 +36,8 @@ Emacs workspace tools.
 Magent support is optional and requires its separate package. Its in-process
 client keeps Agent Chat's control plane local, so Magent conversations also work
 in TRAMP projects.
+Antigravity CLI (AGY) uses ~agy acp~ through ~acp-collection~. In a TRAMP
+project the CLI runs locally and delegates workspace tools to Emacs.
 
 *** Upgrading from codex-acp
 
@@ -75,8 +77,8 @@ deltas and does not expose its Web-only presentation cards or commands.
 Use ~? l~ or ~/load SESSION-ID~ to continue a saved DSH session after its
 previous client releases it. With ~session/resume~, the model retains context
 and the new view shows messages from the resumed conversation as they arrive.
-Use ~? F~ to hand off local history to a new DSH conversation. A normal
-reconnect starts a new session. Use the history picker to continue a saved one.
+Use ~? r~ to reconnect to the current DSH session and keep the local transcript.
+Use ~? F~ to hand off local history to a new DSH conversation.
 
 *** Source-only dependencies
 
@@ -93,6 +95,78 @@ Agent Chat. These are setup commands; keep them out of the normal init file.
   (package-vc-install '(ebox :url "https://github.com/emacs-taf/ebox"
                             :lisp-dir ".")))
 #+end_src
+
+** Harness capabilities
+
+For local Codex projects, ~agent-chat-codex-local-backend~ defaults to
+~external~. Choose ~emacs~ for the in-process adapter and its workspace
+controls. TRAMP and general Codex conversations always use the Emacs
+adapter. Existing connections keep their original backend.
+
+External Codex has the lowest maintenance priority (P3). This applies
+to work specific to ~codex-acp~, including feature parity with Emacs Codex.
+
+These tables cover the built-in configurations and the optional DSH profile
+above. The CLI capability checks used ~codex-acp~ 2.1.1, ~agy acp~ 1.5.32
+and DSH's ACP agent reporting 0.0.1. Agent Chat checks the connected
+client's operations and live ACP capabilities in ~agent-chat--capability~.
+Use ~?~ to see which actions are available in the current session.
+Use ~? D~ or ~M-x agent-chat-describe-capabilities~ from either pane
+to see why an action is unavailable. The report distinguishes missing
+ACP declarations, missing adapter operations, disabled settings and
+temporary blockers such as pending approvals or active child jobs.
+It reads the current connection without sending test prompts or fetching
+quota. Press ~g~ to refresh or ~q~ to close the report.
+
+*** Sessions and workspaces
+
+| Harness        | Workspace       | List | Restore | Fork | Rename  | Change workspace |
+|----------------+-----------------+------+---------+------+---------+------------------|
+| External Codex | Local project   | Yes  | Load    | Yes  | Command | No               |
+| Emacs Codex    | Local and TRAMP | Yes  | Load    | Yes  | Yes     | Same ID          |
+| Magent         | Local and TRAMP | Yes  | Load    | Yes  | Yes     | Same ID          |
+| AGY            | Local and TRAMP | Yes  | Load    | Yes  | Adapter | New ID           |
+| DSH            | Local only      | Yes  | Resume  | No   | Command | No               |
+
+- ~? l~ and ~? r~ prefer ~session/load~ to replay saved messages.
+  ~session/resume~ continues with the saved context without replay. Listing
+  is separate. You can also supply an ID with ~/load SESSION-ID~.
+- ~? f~ requires both ~session/fork~ and ~session/load~. Changing workspace
+  with ~? w~ also needs explicit adapter support. Magent can return from B
+  to an unchanged A with B's progress. AGY forks on each move and restores
+  the model, effort and session title on the new branch.
+- For entries marked “Command”, the session must advertise ~/rename~
+  and be idle. AGY stores titles in Emacs when the CLI lacks
+  native title support. On TRAMP, AGY needs ~session/list~ to verify
+  workspace ownership before offering restore or fork.
+
+*** Prompts and running tasks
+
+| Harness                       | Images | Steer | Quota | Suggestions | Background terminals |
+|-------------------------------+--------+-------+-------+-------------+----------------------|
+| External Codex                | Yes    | No    | No    | No          | No                   |
+| Emacs Codex, local project    | Yes    | Yes   | Yes   | Opt-in      | Watch and stop       |
+| Emacs Codex, general or TRAMP | Yes    | Yes   | Yes   | Opt-in      | No                   |
+| Magent                        | Yes    | Yes   | No    | No          | No                   |
+| AGY, local                    | Yes    | Yes   | Yes   | No          | No                   |
+| AGY, TRAMP                    | Yes    | Yes   | Yes   | No          | No                   |
+| DSH                           | No     | No    | No    | No          | No                   |
+
+- The Images column shows whether the agent accepts image prompts.
+  Model support can vary. Use ~C-c C-s~ to steer an active turn with
+  queued input when the harness supports it. All
+  harnesses can queue input for the next turn and show permission requests.
+- Quota needs the Codex rate-limit API or ~agy usage --json~ with the
+  default profile. Suggestions require ~agent-chat-prompt-suggestions~
+  and Codex ~thread/sample~. Background terminals need a native local
+  Codex workspace. Both Emacs Codex and Magent report subagent status.
+  Use ~? k~ to stop an individual child when its turn supports cancellation.
+- Model, effort, permission mode, slash commands and ~$~ skills depend on
+  the options and commands advertised by the current session.
+- Recording (~? H~) and handoff (~? F~) work locally for all five
+  configurations. A handoff starts a new session with a reference to
+  recorded history. It works even when the target lacks ~session/fork~.
+  The workspace picker controls which local recordings to include.
 
 ** Optional integrations
 
@@ -150,7 +224,19 @@ conversations, for example ~(A3 ⠋2 ?)~.  ~A3~ counts three conversations.
 The spinner marks two running sessions, and ~?~ marks one waiting for input.
 ~!~ marks failed or disconnected sessions.  With no open conversations, the
 indicator shows ~A0~.
-Hover over the indicator for session titles and full statuses.
+
+With the Emacs Codex backend in a local project, the message header shows
+~BG 2~ while two tasks run in the background. Hover for task details.
+~Ready~ means another prompt can be sent. A question mark means the task
+list is unavailable. The global indicator totals known tasks across sessions
+as ~BG2~. Finishing a background command updates its original Activity entry
+even during a later prompt.
+
+Use ~C-c C-k~ or ~? k~ on a running subagent or an expanded background
+command to stop just that task. From the draft or an Activity group heading,
+choose the task from a list. ~C-u C-c C-k~ always opens the list.
+A subagent must advertise that its current turn can be cancelled.
+~C-c C-c~ still interrupts the main conversation.
 
 The draft header also shows the session title on the right; hover over a
 shortened title to see its full text.
@@ -166,12 +252,36 @@ extra model request if the draft and queue are empty. A suggestion appears in
 the draft header. Use ~C-c ? y~ or ~M-x agent-chat-insert-prompt-suggestion~
 to insert it as an editable draft, then ~C-c C-j~ to send it.
 
+Each sent prompt shows its local send time at the top right. Wrapped lines
+and subsequent paragraphs leave the same space on the right. Copying the
+message omits the timestamp and the extra line breaks. Queued prompts get
+their time when dispatched. On replay, Agent Chat uses the original message
+time or a reliable match in the local archive. Unknown times stay blank.
+
+Set ~agent-chat-prompt-time-format~ to a ~format-time-string~ format such
+as ~"[%H:%M:%S]"~, or to ~nil~ to hide the column. The default tries each
+format in order, keeping at least 24 columns for the prompt body. If none
+fits, the prompt gets the full width.
+
+#+begin_src emacs-lisp
+(setq agent-chat-prompt-time-format
+      '("[%Y-%m-%d %a %H:%M]" "[%m-%d %H:%M]" "[%H:%M]"))
+#+end_src
+
 ~gg/G~ and ~C-u/C-d~ use the normal Emacs/Evil movement bindings in the focused
 window.  In the message pane, ~C-n~ jumps to the next message or process-group
 block; ~C-p~ moves to the current block's start, then to the previous block.
 Paragraphs, lists and expanded process details stay within their parent block.
 Numeric prefix arguments repeat the jump.  The draft keeps its editing keys.
-~TAB~ on a process or tool heading expands or collapses it in place.
+Emacs Codex and Magent show each announced subagent on a separate line
+outside the Activity group. Its status follows the child session even when
+the parent is ready for another prompt. Expand the line to see the task,
+tool calls and replies supplied by Codex, or the job ID and a short result
+or error from Magent. Magent distinguishes completed, failed, closed and
+cancelled jobs. Reconnecting restores job status. ~C-c C-k~ stops the
+selected cancellable child and leaves the parent and other children running.
+
+~TAB~ on a process, tool or subagent heading expands or collapses it in place.
 Inside expanded tool or reasoning text, ~TAB~ collapses that detail and returns
 to its heading.
 In the message pane, ~C-c '~ opens the message at point in a read-only source
@@ -204,8 +314,18 @@ to ask the agent to continue the task in a new turn in the same session. This
 works with an empty queue.
 
 ~C-c C-s~ or ~? s~ acts on the first queued prompt. It can steer an active
-turn with the Emacs Codex backend or Antigravity CLI (~agy acp~, 1.5.0 or
-newer). When the session is idle, it starts a new turn with that prompt.
+turn with Emacs Codex, Magent or Antigravity CLI (~agy acp~, 1.5.0 or
+newer) in local and TRAMP projects.
+
+- Magent finishes the current response or tool batch, then adds the prompt
+  to the same turn before the next model request. If the turn stops first,
+  the prompt stays queued. Steer requires room for another model request.
+- AGY accepts one additional prompt during the turn. In a TRAMP project
+  both prompts share the same tools and turn grants until both replies
+  arrive. Cancelling the turn stops the tools and revokes those grants
+  immediately.
+
+When the session is idle, the same shortcut starts a new turn with the prompt.
 An interrupted or failed queue can be sent one prompt at a time this way.
 A flowing queue still sends automatically in order.
 
@@ -256,16 +376,57 @@ picker.  An open session reuses its buffer, including while it is running.
 Backends that advertise only ~session/resume~ continue the saved context without
 replaying earlier messages; the new view explicitly notes this limitation.
 
-~C-c C-w~ or ~? w~ changes the working directory of an idle Emacs Codex session
-on the same host. The conversation keeps its ID, history, and draft. If prompts
-are queued, confirm moving them to the chosen directory. After the switch,
-send or steer them with ~C-c C-s~. Directory grants and permission bypass
-must be granted again for the new workspace.
+After a disconnect, ~? r~ or ~/reconnect~ restores the current session by ID.
+Agent Chat keeps the draft and pauses queued prompts until you send them.
+With ~session/load~, the saved history replaces the local transcript on
+success. With ~session/resume~, the local transcript stays visible. If
+recovery fails, the transcript stays available and you can retry the same ID.
+
+~C-c C-n~, ~? n~ and ~/new~ run ~agent-chat-new~. By default the new
+session opens in the current window with the same agent and workspace.
+From either pane, focus moves to the new draft. The previous session and
+its draft stay available. Use ~C-u C-c C-n~ to choose another agent.
+Set ~agent-chat-new-same-window~ to ~nil~ to restore the previous
+~pop-to-buffer~ behavior and follow ~display-buffer-alist~.
+
+~C-c C-w~ or ~? w~ changes the working directory of an idle conversation
+on the same host. The conversation keeps its visible history and draft.
+If prompts are queued, confirm moving them to the new directory. They
+stay paused until you send or steer them with ~C-c C-s~. Directory grants
+and permission bypass must be granted again. Local recording keeps its
+on/off setting and subsequent turns go to the new workspace's archive.
+Finish pending approvals, renames and handoffs before switching.
+For TRAMP, the entire remote prefix must match, including any hops.
+
+- Emacs Codex keeps its session ID and connection.
+- Magent runs commands and resolves relative file paths in the selected
+  directory, including subdirectories. Session storage and project rules
+  stay scoped to the project root. Wait for queued, running or waiting
+  child jobs to finish before moving, even within one project.
+  Magent keeps the ID and saves a snapshot in each project as you leave.
+  On A → B → A, the conversation brings back B's committed messages,
+  attachments and tool results, even after a restart. Magent checks that
+  A's saved session still matches the snapshot it left. It refuses to
+  overwrite a busy session, independent edits or an unrelated session
+  with the same ID. Older moves without a saved checkpoint cannot be
+  verified. Ordinary ~/load~ stays within the current project.
+- AGY creates a branch with a new ID in the target directory. It keeps the
+  original session in the old workspace. After ~session/fork~ and
+  ~session/load~, Agent Chat restores the selected model first, then the
+  effort offered by that model and the title. It leaves the target's
+  permission mode in place. If a setting is unavailable or rejected, the
+  original connection, draft and queue stay in the original workspace.
+  Resuming the original ID would keep the old command working directory.
+  Reconnect and subsequent recording use the new branch.
+
+Use a Magent or ~acp-collection~ version with workspace support. Agent Chat
+checks the connected adapter's operations and negotiated ACP capabilities
+when offering actions in the menu and slash completions.
 
 ~C-c C-f~, ~? f~, ~/fork~ or ~M-x agent-chat-fork~ branches a conversation into a
 new persistent session with the same backend, workspace, scope, model and effort.
-The backend must advertise both ACP ~session/fork~ and ~session/load~; the Emacs
-Codex adapter and Magent support these for local and TRAMP conversations.
+The backend must advertise both ACP ~session/fork~ and ~session/load~.
+Emacs Codex, Magent and AGY support both in local and TRAMP projects.
 History is loaded from the new backend session.  The original keeps its draft
 and queue;
 Agent Chat permission bypass and additional directory grants are not inherited.
@@ -284,10 +445,36 @@ agent carries a reference to the frozen history, including recorded tool
 results and attachments. If startup or the archive check fails, the source
 buffer stays open and Emacs reports the reason.
 
+After a local workspace change, ~? F~ offers a choice of recorded
+workspaces before you select an agent. Press ~RET~ for the current
+workspace only. To include another workspace, select it by name. If
+more choices remain, repeat or choose /Finish selection/. Check the
+included directories, batch counts and recording gaps in the agent picker.
+Each handoff makes its own selection.
+
+For example, after A → B → A, the default includes both recorded visits
+to A, even when AGY created a new session ID. Selecting B includes the
+three visits in order. Later messages in an old branch stay in that
+branch. A live conversation keeps showing previously inherited messages
+when you move. Seeing those messages does not automatically include their
+original workspace in the next handoff.
+
+The archive records local workspace paths and batch references on each
+move. Only an explicit selection copies another workspace's recorded
+messages, tool results and referenced attachments into the current
+workspace. Those copies remain under ~.agent-chat-history/~. The target
+needs no access to the other directories. If a selected archive is missing
+or invalid, the handoff stops before opening the target. Earlier moves
+made without a saved link cannot be reconstructed automatically.
+
 ~agent-chat-record-history~ defaults to recording local sessions. Toggle an
 individual session with ~M-x agent-chat-toggle-history-recording~ or ~? H~
-between turns. The setting and handoff references survive ~/load~. Archives
-live in the workspace's private ~.agent-chat-history/~ directory, which Git
+between turns. The setting and handoff references survive ~/load~.
+If automatic recording fails, Agent Chat logs a warning in ~*Warnings*~ and
+keeps the conversation running. The local history may be incomplete. Pending
+writes are retried on the next flush.
+
+Archives live in the workspace's private ~.agent-chat-history/~ directory, which Git
 ignores. Keep referenced files available for saved sessions and clean up the
 directory manually when you no longer need those histories. The built-in Codex,
 Magent, and Antigravity CLI configurations and the DSH configuration above
@@ -297,8 +484,7 @@ for a target.
 If a saved session already has an active writer, ~C-c C-f~ forks its history
 while the original stays open.  To continue the same session, release it in
 the other client and press ~? r~ (Retry same session).  This retries the saved
-ID, including when loading a newly created fork fails.  Other reconnects
-start a new session.
+ID, including when loading a newly created fork fails.
 
 Pending prompts appear one per line above the draft. A leading absolute file
 reference shows its filename and line range. Hover over the summary for the
@@ -307,8 +493,8 @@ Click ~Queue N~ in the draft header or press ~? Q~ to manage the full queue.
 
 When an Emacs Codex file tool or command working directory needs access
 outside the project, its operation pauses for the normal approval transient.
-~Y~ allows the displayed directory tree until disconnect and retries the
-operation in the current turn; ~n~ rejects it.  Directory grants always ask,
+~y~ allows the displayed tree for this turn, ~a~ until disconnect, and ~d~
+rejects access. Approval retries the operation in the current turn. Directory grants always ask,
 even with session permission bypass enabled.  Writes and commands still use
 their ordinary operation approvals.  ~q~ or switching away defers the request;
 ~C-c C-p~ reopens it.  Background conversations never steal focus.
