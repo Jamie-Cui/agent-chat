@@ -355,9 +355,10 @@ current model, backend permission mode, frontend bypass state, pending approval
 count and queued prompt count.  Settings stay visible but disabled while a
 turn runs or no choices are available.  Authentication appears only when applicable.
 
-Use ~? l~ for saved sessions, including entering a session ID.  ~? Q~ opens the
-input queue, where ~d~ withdraws, ~e~ edits, ~s~ steers the selected prompt into
-the active turn, and ~c~ clears pending prompts. Native window commands
+Use ~? l~ for saved sessions, including entering a session ID.  Press ~C-c C-q~
+in the draft or message pane, or use ~? Q~, to open the input queue.
+There, ~d~ withdraws, ~e~ edits, ~s~ steers the selected prompt into the
+active turn, and ~c~ clears pending prompts. Native window commands
 move between messages and the draft; ~agent-chat-browse-history~ and
 ~agent-chat-focus-prompt~ remain available through ~M-x~.
 
@@ -489,7 +490,8 @@ ID, including when loading a newly created fork fails.
 Pending prompts appear one per line above the draft. A leading absolute file
 reference shows its filename and line range. Hover over the summary for the
 full text. Steer, Edit and Withdraw appear after the message as space permits.
-Click ~Queue N~ in the draft header or press ~? Q~ to manage the full queue.
+To manage the full queue, press ~C-c C-q~ or ~? Q~, or click ~Queue N~ in
+the draft header.
 
 When an Emacs Codex file tool or command working directory needs access
 outside the project, its operation pauses for the normal approval transient.

@@ -4031,6 +4031,7 @@ Use C-+ or C-= to enlarge and C-- to shrink."
                      ("C-c C-f" . agent-chat-fork)
                      ("C-c C-r" . agent-chat-rename-session)
                      ("C-c C-j" . agent-chat-submit)
+                     ("C-c C-q" . agent-chat-queue)
                      ("C-c C-s" . agent-chat-queue-steer-next)
                      ("C-c C-w" . agent-chat-change-workspace)))
     (define-key map (kbd (car binding)) (cdr binding))))
