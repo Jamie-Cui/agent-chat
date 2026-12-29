@@ -176,12 +176,17 @@ Also discard stale requests and release the idle timer when nothing remains."
         (list "q" "Defer" #'transient-quit-one)))
 
 (defun agent-chat-request--alternate-keys (_children)
-  "Bind navigation aliases without duplicating the visible menu rows."
-  (let ((keys (plist-get (transient-scope) :queue)))
+  "Bind hidden aliases for navigation and question submission."
+  (let* ((scope (transient-scope))
+         (keys (plist-get scope :queue))
+         (submit (assoc "RET" (plist-get scope :respond))))
+    ;; Evil can bind GUI Return directly, preventing translation to RET.
+    ;; Reuse the whole suffix so both keys have the same readiness check.
     (transient-parse-suffixes
      'agent-chat-request--menu
-     (list (cons "C-p" (cdr (assoc "p" keys)))
-           (cons "C-n" (cdr (assoc "N" keys)))))))
+     (append (list (cons "C-p" (cdr (assoc "p" keys)))
+                   (cons "C-n" (cdr (assoc "N" keys))))
+             (when submit (list (cons "<return>" (cdr submit))))))))
 
 (defun agent-chat-request--display (buffer _alist)
   "Display BUFFER below the requesting conversation's message/draft pair."

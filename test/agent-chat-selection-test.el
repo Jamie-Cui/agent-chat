@@ -80,6 +80,7 @@
   (agent-chat-selection-test-with-turn
     (agent-chat--incoming-request session (agent-chat--test-permission 7))
     (agent-chat-requests)
+    (should-not (lookup-key transient--transient-map [return]))
     ;; The question arrives after the first popup has installed its keymap.
     (agent-chat--incoming-request session (agent-chat-selection-test-form))
     (execute-kbd-macro (kbd "C-n"))
@@ -186,6 +187,9 @@
 
 (ert-deftest agent-chat-selection-text-uses-only-marker-and-preserves-draft ()
   (agent-chat--with-test-queue
+   ;; Reproduce the explicit GUI Return binding in Evil normal state.
+   (use-local-map (copy-keymap (current-local-map)))
+   (local-set-key [return] #'agent-chat-submit)
    (insert "Ask me") (agent-chat-submit)
    (insert "Untouched")
    (agent-chat--test-update session "agent_message_chunk"
@@ -202,7 +206,8 @@
          (transient--show)
          (with-current-buffer transient--buffer-name
            (should (string-search "Send “B”" (buffer-string))))
-         (execute-kbd-macro (kbd "RET"))
+         (execute-kbd-macro [return])
+         (should (eq (key-binding [return]) #'agent-chat-submit))
          (should (equal sent '("B" "Ask me")))
          (should (equal "Untouched" (buffer-string)))
          (should-not (agent-chat--session-requests session)))
