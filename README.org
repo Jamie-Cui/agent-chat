@@ -463,7 +463,7 @@ original workspace in the next handoff.
 The archive records local workspace paths and batch references on each
 move. Only an explicit selection copies another workspace's recorded
 messages, tool results and referenced attachments into the current
-workspace. Those copies remain under ~.agent-chat-history/~. The target
+workspace. Those copies stay in its local archive. The target
 needs no access to the other directories. If a selected archive is missing
 or invalid, the handoff stops before opening the target. Earlier moves
 made without a saved link cannot be reconstructed automatically.
@@ -475,13 +475,24 @@ If automatic recording fails, Agent Chat logs a warning in ~*Warnings*~ and
 keeps the conversation running. The local history may be incomplete. Pending
 writes are retried on the next flush.
 
-Archives live in the workspace's private ~.agent-chat-history/~ directory, which Git
-ignores. Keep referenced files available for saved sessions and clean up the
-directory manually when you no longer need those histories. The built-in Codex,
-Magent, and Antigravity CLI configurations and the DSH configuration above
-support handoff. Other local agents can opt in with ~:handoff t~ when their
-workspace tools can read local archive files. Set ~:handoff nil~ to disable it
-for a target.
+On the first write in a new workspace, Agent Chat creates a private
+~.agent/history/agent-chat/~ directory with its own ~.gitignore~. Other
+tools can share ~.agent/~ and ~.agent/history/~. Agent Chat leaves their
+permissions, Git rules and files alone.
+
+Workspaces with only ~.agent-chat-history/~ continue to use it. If both
+layouts exist, new sessions use ~.agent/history/agent-chat/~ and existing
+sessions reopen in place. If the same session exists in both, the new
+layout takes precedence. Sessions saved under the intermediate
+~.agent-chat/history/~ layout can also reopen in place.
+Saved handoffs refer to files by absolute path. Leave those files in place
+until you no longer need the corresponding histories.
+
+The built-in Codex, Magent, and Antigravity CLI configurations and the DSH
+configuration above support handoff. Other local agents can opt in with
+~:handoff t~ when their workspace tools can read local archive files. Set
+~:handoff nil~ to disable it for a target.
+
 If a saved session already has an active writer, ~C-c C-f~ forks its history
 while the original stays open.  To continue the same session, release it in
 the other client and press ~? r~ (Retry same session).  This retries the saved

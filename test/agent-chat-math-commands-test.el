@@ -80,7 +80,7 @@
                            "<svg xmlns='http://www.w3.org/2000/svg' width='8000' height='80'><path d='M0 0h8000v80H0Z'/></svg>"
                            'svg t :height 80 :ascent 87))
                    (preview (agent-chat--math-image-text "\\[x\\]" image t (selected-window))))
-              (should (<= (string-pixel-width preview (current-buffer))
+              (should (<= (agent-chat--string-pixel-width preview (current-buffer))
                           (- (window-body-width nil t) (* 4 (window-font-width)))))
             (should-not (image-property image :max-width))))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))

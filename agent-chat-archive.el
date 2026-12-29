@@ -26,6 +26,37 @@
   "Return the recorded image origins for ARCHIVE."
   (gethash archive agent-chat-archive--image-directories))
 
+(defun agent-chat-archive--roots (cwd)
+  "Return the history roots in CWD in lookup order, without trailing slashes."
+  (list (expand-file-name ".agent/history/agent-chat" cwd)
+        (expand-file-name ".agent-chat-history" cwd)
+        ;; The intermediate layout is only for reopening existing sessions.
+        (expand-file-name ".agent-chat/history" cwd)))
+
+(defun agent-chat-archive--parents (root)
+  "Return directories between the workspace and ROOT, outermost first."
+  (let ((parent (directory-file-name (file-name-parent-directory root))))
+    (pcase (file-name-nondirectory root)
+      ("agent-chat" (list (directory-file-name (file-name-parent-directory parent)) parent))
+      ("history" (list parent))
+      (".agent-chat-history" nil))))
+
+(defun agent-chat-archive--root (archive)
+  "Return ARCHIVE's history root without a trailing slash."
+  (directory-file-name (file-name-parent-directory (agent-chat-archive-directory archive))))
+
+(defun agent-chat-archive--session-directory (cwd key)
+  "Choose a directory for session KEY in CWD without creating it.
+Keep existing sessions in place and legacy workspaces together."
+  (let* ((roots (agent-chat-archive--roots cwd))
+         (current (car roots))
+         (legacy (cadr roots))
+         (root (or (seq-find (lambda (dir) (file-directory-p (expand-file-name key dir)))
+                             roots)
+                   (and (file-directory-p legacy) (not (file-exists-p current)) legacy)
+                   current)))
+    (file-name-as-directory (expand-file-name key root))))
+
 (defun agent-chat-archive--private-directory (directory)
   "Create DIRECTORY if necessary and require it to be private."
   (unless (file-exists-p directory)
@@ -68,9 +99,17 @@
 (defun agent-chat-archive--ensure (archive)
   "Create ARCHIVE's workspace storage on first write."
   (let* ((directory (agent-chat-archive-directory archive))
-         (root (file-name-directory (directory-file-name directory)))
+         (root (agent-chat-archive--root archive))
          (ignore (expand-file-name ".gitignore" root)))
-    (agent-chat-archive--private-directory (directory-file-name root))
+    ;; Other agents can share these parents.  Leave their modes and Git
+    ;; rules alone and check each component before creating its children.
+    (dolist (parent (agent-chat-archive--parents root))
+      (unless (file-exists-p parent)
+        (condition-case nil (make-directory parent)
+          (file-already-exists nil)))
+      (unless (and (not (file-symlink-p parent)) (file-directory-p parent))
+        (signal 'file-error (list "Invalid archive parent directory" parent))))
+    (agent-chat-archive--private-directory root)
     (unless (file-exists-p ignore)
       (condition-case nil (agent-chat-archive--write ignore "*\n")
         (file-already-exists nil)))
@@ -149,8 +188,7 @@ ORIGIN is `new', `load', `resume' or `move'.  Return nil for remote workspaces."
   (unless (file-remote-p cwd)
     (let* ((key (secure-hash 'sha256 (prin1-to-string (list agent scope id))))
            (archive (agent-chat-archive--create
-                     :directory (expand-file-name (concat ".agent-chat-history/" key "/")
-                                                  (file-truename cwd))
+                     :directory (agent-chat-archive--session-directory (file-truename cwd) key)
                      :recording agent-chat-record-history))
            (file (agent-chat-archive--state-file archive)))
       (if (file-exists-p file)
@@ -192,7 +230,8 @@ ORIGIN is `new', `load', `resume' or `move'.  Return nil for remote workspaces."
 
 (defun agent-chat-archive--cwd (archive)
   "Return the canonical local workspace containing ARCHIVE."
-  (expand-file-name "../../" (agent-chat-archive-directory archive)))
+  (let ((root (agent-chat-archive--root archive)))
+    (file-name-parent-directory (or (car (agent-chat-archive--parents root)) root))))
 
 (defun agent-chat-archive--visit (archive)
   "Freeze the batch names added during the current visit to ARCHIVE.
@@ -300,12 +339,18 @@ Keep SENT-AT when a prompt is recorded only after acknowledgement."
 
 (defun agent-chat-archive--check-path (file cwd)
   "Require FILE to be a readable, regular archive file within CWD."
-  (let ((root (expand-file-name ".agent-chat-history" cwd)))
-    (unless (and (stringp file) (file-name-absolute-p file) (not (file-remote-p file))
-                 (not (file-symlink-p root)) (not (file-symlink-p file))
-                 (file-regular-p file) (file-readable-p file)
-                 (file-in-directory-p file root))
-      (signal 'file-error (list "Archive is unavailable inside the target workspace" file)))))
+  (unless (and (stringp file) (file-name-absolute-p file) (not (file-remote-p file))
+               (not (file-remote-p cwd))
+               ;; Check both the recorded path and its destination.  A link
+               ;; from one layout to the other must not pass as the latter.
+               (seq-some (lambda (root)
+                           (and (string-prefix-p (file-name-as-directory root) file)
+                                (not (seq-some #'file-symlink-p (agent-chat-archive--parents root)))
+                                (not (file-symlink-p root))
+                                (file-in-directory-p file root)))
+                         (agent-chat-archive--roots (file-truename cwd)))
+               (not (file-symlink-p file)) (file-regular-p file) (file-readable-p file))
+    (signal 'file-error (list "Archive is unavailable inside the target workspace" file))))
 
 (defun agent-chat-archive--handoff-manifests (file cwd)
   "Return the validated handoff chain ending at FILE, oldest first, in CWD."

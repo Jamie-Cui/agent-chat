@@ -134,6 +134,7 @@
 (require 'org-latex-preview nil t)
 
 (declare-function image-size "image.c" (spec &optional pixels frame))
+(declare-function treesit-node-check "treesit.c" (node property))
 (declare-function org-latex-preview-place "org-latex-preview"
                   (processing-type entries &optional numbering-offsets latex-preamble))
 (declare-function org-latex-preview-clear-cache "org-latex-preview"
@@ -2442,7 +2443,9 @@ Callbacks from closed/replaced sessions cannot modify the current session."
              (when (or (agent-chat--live-p session) (agent-chat--workspace-candidate-p session))
                (with-current-buffer (agent-chat--session-buffer session)
                  (funcall callback value)))))
-         (failed (value)
+         (failed (value &optional raw)
+           ;; Emacs 30 testcover reads callback arguments and warns on `_raw'.
+           (ignore raw)
            (settle (or failure
                        (lambda (err) (agent-chat--connection-error session err))) value)))
       (when timeout
@@ -2456,7 +2459,7 @@ Callbacks from closed/replaced sessions cannot modify the current session."
                :client (agent-chat--session-client session)
                :buffer (agent-chat--session-buffer session) :request request
                :on-success (lambda (value) (settle success value))
-               :on-failure (lambda (value &optional _raw) (failed value))))
+               :on-failure #'failed))
             ;; acp.el fails in-flight requests on exit.  Observe idle exits too.
             (when-let* ((process (map-elt (agent-chat--session-client session) :process))
                         ((processp process))
@@ -4255,6 +4258,10 @@ viewport filler lets Emacs wrap it again after a font or window size change."
        line))
    (split-string rendered "\n" nil)))
 
+;; Ebox 3.0 supplies the buffer-aware measurement on Emacs 30 and uses
+;; native `string-pixel-width' on 31+.  Keep its private API in one place.
+(defalias 'agent-chat--string-pixel-width #'ebox--buffer-string-pixel-width)
+
 (defun agent-chat--prompt-row-end (line start prefix width buffer)
   "Fit LINE from START with PREFIX into WIDTH pixels using BUFFER's fonts.
 Measure actual display strings, including tabs and image attachments."
@@ -4262,7 +4269,9 @@ Measure actual display strings, including tabs and image attachments."
          (high (min (length line) (+ start width)))
          (mid high))
     (while (< low high)
-      (if (<= (string-pixel-width (concat prefix (substring line start mid)) buffer) width)
+      (if (<= (agent-chat--string-pixel-width
+               (concat prefix (substring line start mid)) buffer)
+              width)
           (setq low mid)
         (setq high (1- mid)))
       (setq mid (/ (+ low high 1) 2)))
@@ -4305,7 +4314,7 @@ Only inserted line breaks and the time column are copy decorations."
                                          'agent-chat-copy-decoration t)
                  unless (or (string-blank-p stamp) (string-match-p "[\t\r\n]" stamp))
                  thereis
-                 (let* ((offset (+ unit (string-pixel-width stamp buffer)))
+                 (let* ((offset (+ unit (agent-chat--string-pixel-width stamp buffer)))
                         (body (- width offset (* 2 unit))))
                    ;; Two columns for the prompt prefix and 24 for its text.
                    (when (>= body (* 26 unit))
