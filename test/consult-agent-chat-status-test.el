@@ -23,7 +23,7 @@
     (setf (agent-chat--session-phase agent-chat--session) 'ready
           (agent-chat--session-cancelling agent-chat--session) t)
     (should (string-match-p "Cancelling" (agent-chat--conversation-status)))
-    (setf (agent-chat--session-permissions agent-chat--session) '((1) (2)))
+    (setf (agent-chat--session-requests agent-chat--session) '((1) (2)))
     (setq agent-chat--queue '((:id 1)) agent-chat--queue-paused t)
     (let ((status (agent-chat--conversation-status)))
       (should (string-match-p "Approval 2.*Queue 1 paused" status))

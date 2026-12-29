@@ -151,9 +151,9 @@
           (setf (agent-chat--session-busy source) t)
           (should-error (agent-chat-fork-to-agent 'magent) :type 'user-error)
           (setf (agent-chat--session-busy source) nil
-                (agent-chat--session-permissions source) '(("pending")))
+                (agent-chat--session-requests source) '(("pending")))
           (should-error (agent-chat-fork-to-agent 'magent) :type 'user-error)
-          (setf (agent-chat--session-permissions source) nil)
+          (setf (agent-chat--session-requests source) nil)
           (cl-letf (((symbol-function 'agent-chat--start)
                      (lambda (agent cwd scope startup)
                        (setq captured startup)

@@ -82,7 +82,7 @@
          (phase (and session (agent-chat--session-phase session)))
          (state (and agent-chat--state (agent-chat--state-status agent-chat--state))))
     (cond
-     ((and session (or (agent-chat--session-permissions session)
+     ((and session (or (agent-chat--session-requests session)
                        (eq phase 'authentication-required))) 'waiting)
      ((or (memq phase '(failed disconnected))
           (and session (agent-chat--session-stopped session))) 'failed)

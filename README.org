@@ -1,8 +1,9 @@
 * Agent Chat
 
-An Emacs ACP frontend with an editable draft, streamed messages, permission
-prompts, queued input, session history, image attachments and local/TRAMP Codex
-workspace tools. Loading the package does not start an agent process.
+An Emacs ACP frontend with an editable draft, streamed messages, choice
+questions, permissions, queued input, session history, image attachments
+and local/TRAMP Codex workspace tools. Loading the package does not start
+an agent process.
 
 ** Installation
 
@@ -114,7 +115,7 @@ Use ~?~ to see which actions are available in the current session.
 Use ~? D~ or ~M-x agent-chat-describe-capabilities~ from either pane
 to see why an action is unavailable. The report distinguishes missing
 ACP declarations, missing adapter operations, disabled settings and
-temporary blockers such as pending approvals or active child jobs.
+temporary blockers such as pending requests or active child jobs.
 It reads the current connection without sending test prompts or fetching
 quota. Press ~g~ to refresh or ~q~ to close the report.
 
@@ -305,9 +306,30 @@ the owning conversation without moving the reading cursor.  Inserting a file,
 skill or clipboard image selects the draft at its saved insertion point.
 Menus retain their originating session and reject actions after it reconnects.
 
-Pending approvals appear directly below the selected conversation, within
-its column.  Press ~q~ or switch away to defer a request.  Use ~C-c C-p~
-in the draft or message pane to reopen it.
+Approvals and choice questions share one Transient menu below the selected
+conversation. It opens when Emacs is idle. Press ~C-c C-p~ in either pane,
+~? P~ or ~M-x agent-chat-requests~ to reopen the oldest pending request.
+The existing ~/approvals~ command also opens this menu.
+
+- Use ~C-p~ and ~C-n~ (or ~p~ and ~N~) to move between pending requests.
+  Press ~v~ to read full details, then ~C-c C-p~ to return.
+- For questions, press a numbered key to select or toggle an option. Use
+  ~RET~ to submit after reviewing your choices. Press ~q~ or switch windows
+  to defer with your selections intact. Session permission bypass never
+  answers a question.
+- For an ACP form, ~d~ declines and ~x~ cancels. Agent Chat accepts
+  session-scoped ~elicitation/create~ forms with single-choice, multiple-choice
+  or boolean fields. Other fields and URL requests are unsupported.
+  The Emacs Codex adapter in ~acp-collection~ translates Codex
+  ~item/tool/requestUserInput~ questions with predefined options to these
+  forms. Reconnect after updating both packages to negotiate form support.
+- For ordinary replies, a completed question such as “Which format?”
+  followed by separate lines ~1. PDF~ and ~2. HTML~ offers a quick reply.
+  Choosing ~2~ and pressing ~RET~ sends just ~2~ as the next message.
+  Lettered lists send the original letter. Your draft stays intact.
+  Press ~x~ to dismiss, or type and send your own reply. Queued prompts
+  take precedence. Set ~agent-chat-selection-detect-text~ to ~nil~ to
+  turn off text recognition while keeping ACP forms.
 
 After interruption finishes, use ~? c~, ~/continue~ or ~M-x agent-chat-continue~
 to ask the agent to continue the task in a new turn in the same session. This
@@ -349,9 +371,9 @@ local PNG resizer is unavailable.  Graphical Emacs uses ~sips~ on macOS or
 ImageMagick where available.
 
 The ~?~ menu groups actions into Conversation, Sessions, Input queue,
-Settings / connection, and Permissions.  ~m~ chooses a model and then offers
+Settings / connection, and Requests / permissions.  ~m~ chooses a model and then offers
 its reasoning effort; ~o~ opens all advertised settings.  The menu shows the
-current model, backend permission mode, frontend bypass state, pending approval
+current model, backend permission mode, frontend bypass state, pending request
 count and queued prompt count.  Settings stay visible but disabled while a
 turn runs or no choices are available.  Authentication appears only when applicable.
 
@@ -396,7 +418,7 @@ If prompts are queued, confirm moving them to the new directory. They
 stay paused until you send or steer them with ~C-c C-s~. Directory grants
 and permission bypass must be granted again. Local recording keeps its
 on/off setting and subsequent turns go to the new workspace's archive.
-Finish pending approvals, renames and handoffs before switching.
+Finish pending requests, renames and handoffs before switching.
 For TRAMP, the entire remote prefix must match, including any hops.
 
 - Emacs Codex keeps its session ID and connection.
@@ -439,7 +461,7 @@ selected.
 
 ~M-x agent-chat-fork-to-agent~ or ~? F~ hands a local conversation to another
 agent in a new buffer. The source must be ready and idle, with an empty queue
-and no pending approvals. Its draft stays in the source buffer. Check the
+and no pending requests. Its draft stays in the source buffer. Check the
 recorded coverage in the agent picker. The new buffer shows the archived
 messages above its own conversation. The first message you send to the new
 agent carries a reference to the frozen history, including recorded tool

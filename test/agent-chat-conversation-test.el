@@ -208,15 +208,15 @@
           (should (equal called (list owner t)))
           (agent-chat-queue-clear)
           (should-not (buffer-local-value 'agent-chat--queue owner))
-          (setf (agent-chat--session-permissions session) '((1 . request)))
-          (cl-letf (((symbol-function 'agent-chat--permission-request-menu)
+          (setf (agent-chat--session-requests session) '((1 . request)))
+          (cl-letf (((symbol-function 'agent-chat-request-show)
                      (lambda (target _request) (setq called (list (current-buffer) target))))
                     ((symbol-function 'agent-chat--permission-toggle-bypass)
                      (lambda (target &rest _) (setq called (list (current-buffer) target)))))
             (dolist (command '(agent-chat-permissions agent-chat-toggle-permission-bypass))
               (call-interactively command)
               (should (equal called (list owner session)))))
-          (setf (agent-chat--session-permissions session) nil)
+          (setf (agent-chat--session-requests session) nil)
           (cl-letf (((symbol-function 'agent-chat--flush-render)
                      (lambda (&rest _) (setq called (current-buffer)))))
             (agent-chat-revert-buffer)
@@ -594,7 +594,7 @@
                 agent-chat--client-maker-override (lambda (_buffer) (list :fixture 'child)))
           (setf (agent-chat--session-client session) client
                 (agent-chat--session-busy session) t
-                (agent-chat--session-permissions session) permissions
+                (agent-chat--session-requests session) permissions
                 (agent-chat--session-config-options session) options
                 (agent-chat--session-emit session) emit
                 (agent-chat--state-status agent-chat--state) 'running)
@@ -644,7 +644,7 @@
                 (should (agent-chat--session-busy session))
                 (should-not (agent-chat--session-cancelling session))
                 (should (eq (agent-chat--session-emit session) emit))
-                (should (eq (agent-chat--session-permissions session) permissions))
+                (should (eq (agent-chat--session-requests session) permissions))
                 (with-current-buffer owner
                   (should (eq (agent-chat--state-status agent-chat--state) 'running))
                   (should (eq agent-chat--queue queued))

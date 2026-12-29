@@ -32,7 +32,7 @@
                   ((id . "mode") (category . "mode") (type . "select")
                    (currentValue . "ask")
                    (options . [((value . "ask") (name . "Ask"))])))
-                (agent-chat--session-permissions session) '((1 . pending)))
+                (agent-chat--session-requests session) '((1 . pending)))
           (setq agent-chat--permission-bypass-session session
                 agent-chat--queue (list (list :id 1 :draft "Queued draft"))
                 agent-chat--queue-paused "Interrupted")
@@ -50,7 +50,7 @@
               (transient--show)
               (with-current-buffer transient--buffer-name
                 (dolist (label '("Model: Test model" "Mode: Ask" "Bypass: ON"
-                                 "Pending approvals: 1" "Queued: 1 (paused)"))
+                                 "Pending requests: 1" "Queued: 1 (paused)"))
                   (should (string-search label (buffer-string)))))
               (should (equal (with-current-buffer owner (buffer-string)) "Unsent draft")))))))))
 

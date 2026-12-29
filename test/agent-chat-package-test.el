@@ -55,7 +55,8 @@
                    (lambda (file)
                      (expand-file-name (concat (file-name-nondirectory file) "c")
                                        ,output))))
-              (dolist (library '("agent-chat-view" "agent-chat" "agent-chat-mode-line"
+              (dolist (library '("agent-chat-view" "agent-chat-request" "agent-chat-selection"
+                                 "agent-chat" "agent-chat-mode-line"
                                  "agent-chat-prompt-suggestions" "agent-chat-quota"
                                  "consult-agent-chat" "editor-context"))
                 (unless (byte-compile-file (expand-file-name (concat library ".el")

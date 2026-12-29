@@ -73,7 +73,7 @@
                 (agent-chat-mode-line--refresh)
                 (should (equal (agent-chat-mode-line--render) " (A3 ⠋ !) "))))
             (with-current-buffer first
-              (setf (agent-chat--session-permissions agent-chat--session) '((permission)))
+              (setf (agent-chat--session-requests agent-chat--session) '((permission)))
               (agent-chat-mode-line--refresh-h))
             (should (equal (agent-chat-mode-line--render) " (A3 ? !) "))
             (should-not agent-chat-mode-line--spinner-timer)
@@ -98,7 +98,7 @@
               (with-current-buffer buffer
                 (dotimes (_ 1000) (agent-chat--publish))
                 (should (zerop scans))
-                (setf (agent-chat--session-permissions agent-chat--session) '((permission)))
+                (setf (agent-chat--session-requests agent-chat--session) '((permission)))
                 (agent-chat--publish)
                 (agent-chat--publish)
                 (should (= scans 1))
@@ -110,7 +110,7 @@
                 (agent-chat--publish)
                 (should (= scans 2))
                 (should (equal (agent-chat-mode-line--render) " (A1 ? BG1) "))
-                (setf (agent-chat--session-permissions agent-chat--session) nil)
+                (setf (agent-chat--session-requests agent-chat--session) nil)
                 (agent-chat--publish)
                 (should (= scans 3))
                 (should (timerp agent-chat-mode-line--spinner-timer)))))

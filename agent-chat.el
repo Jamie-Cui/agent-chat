@@ -41,15 +41,17 @@
 ;; C-g returns Evil editing states to normal.
 ;; C-c RET selects an advertised setting, including legacy models and modes.
 ;; Choosing a model then offers its advertised reasoning effort, when available.
-;; /permissions selects a permission mode in a Transient popup; C-c C-p or
-;; /approvals opens pending approvals.  New approvals open automatically only
+;; /permissions selects a permission mode in a Transient popup.  C-c C-p or
+;; /approvals opens pending approvals and questions.  Requests open automatically only
 ;; while their Agent Chat window is selected, the editor is idle, and no other menu or
 ;; minibuffer is active.  Requests appear in arrival order within each session;
 ;; q or switching away defers without deciding.  C-c C-p reopens deferred ones.
+;; C-p/C-n switch requests.  For questions, toggle choices by number and
+;; press RET to submit.  Permission bypass never answers a question.
 ;; Approvals show directory/command details above Respond, Requests and Inspect
 ;; columns: y allows once, a allows longer when offered, d rejects, p/N move
 ;; between requests, v opens full details, and x explicitly cancels a request.
-;; The header shows the advertised permission mode and pending approval count.
+;; The header shows the advertised permission mode and pending request count.
 ;; Pending approvals stay out of the messages; the header tooltip shows
 ;; C-c C-p to reopen them.  Responses and details live in the approval popup.
 ;; Granted approvals join the collapsible process summary; rejected and
@@ -122,6 +124,8 @@
 (require 'agent-chat-archive)
 (require 'agent-chat-prompt-suggestions)
 (require 'agent-chat-quota)
+(require 'agent-chat-request)
+(require 'agent-chat-selection)
 (require 'agent-chat-view)
 (require 'project)
 (require 'dired)
@@ -2076,7 +2080,7 @@ Manual completion with TAB or `completion-at-point' is always available."
 (cl-defstruct (agent-chat--session
                (:constructor agent-chat--session-create))
   buffer client agent cwd id (phase 'connecting) capabilities auth-methods
-  model mode config-options commands title tools permissions pending-updates
+  model mode config-options commands title tools requests pending-updates
   busy cancelling emit stopped timers sentinel-installed startup replaying)
 
 (cl-defstruct (agent-chat--activity (:constructor agent-chat--activity-create))
@@ -2423,6 +2427,7 @@ Keep transport callbacks and required handoff checks outside this boundary."
         (agent-chat--queue-pause reason)
         (if (agent-chat--session-busy session)
             (agent-chat--finish-turn session (list :type 'error :text reason) t)
+          (agent-chat--respond session 'text-choice)
           (agent-chat--append agent-chat--state 'error reason)))
       (setf (agent-chat--session-phase session) 'disconnected)
       (agent-chat--refresh-session session))))
@@ -2891,11 +2896,14 @@ adds New session and falls back to it if session/list is unsupported."
        (lambda () (agent-chat--fork-settings session (plist-get startup :settings)))))))
 
 (defun agent-chat--initialize-request (_session)
-  "Advertise the frontend's child-session support to every ACP peer."
+  "Advertise child sessions and form questions to every ACP peer."
   (let ((request (acp-make-initialize-request
                   :protocol-version 1
                   :client-info '((name . "agent-chat") (version . "0.1.0")))))
-    ;; acp.el has no keyword for this optional capability yet.
+    ;; Set both explicitly so clients using the minimum acp.el version
+    ;; also send empty capability objects, with no URL support.
+    (setf (alist-get 'elicitation (alist-get 'clientCapabilities (alist-get :params request)))
+          (list (cons 'form (make-hash-table :test #'equal))))
     (setf (alist-get 'subagents (alist-get 'clientCapabilities (alist-get :params request)))
           (make-hash-table :test #'equal))
     request))
@@ -3212,14 +3220,16 @@ Reuse the replay reducer so no prompt token or parent tool IDs are involved."
           ("current_mode_update"
            (setf (alist-get 'currentModeId (agent-chat--session-mode session))
                  (map-elt update 'currentModeId)))
-          ("_codex/permission_resolved"
+          ((or "_codex/permission_resolved" "_codex/elicitation_resolved")
            (let* ((id (map-elt update 'requestId))
-                  (request (cdr (assoc id (agent-chat--session-permissions session)))))
-             (when request
-               (setf (agent-chat--session-permissions session)
-                     (assoc-delete-all id (agent-chat--session-permissions session)))
-               (agent-chat--permission-auto-forget session request)
-               (agent-chat--permission-entry session request "cancelled"))))
+                  (request (cdr (assoc id (agent-chat--session-requests session))))
+                  (question (equal kind "_codex/elicitation_resolved")))
+             (when (and request (if question (agent-chat-selection-p request)
+                                  (not (agent-chat-selection-p request))))
+               (setf (agent-chat--session-requests session)
+                     (assoc-delete-all id (agent-chat--session-requests session)))
+               (agent-chat-request-forget session request)
+               (unless question (agent-chat--permission-entry session request "cancelled")))))
           ("config_option_update"
            (setf (agent-chat--session-config-options session) (map-elt update 'configOptions)))
           ("session_info_update"
@@ -3261,60 +3271,130 @@ Reuse the replay reducer so no prompt token or parent tool IDs are involved."
             (plist-get entry :resolved) resolved)
       (agent-chat--publish))))
 
+(defun agent-chat--add-request (session id request)
+  "Append REQUEST with ID to SESSION's ordered list of pending decisions."
+  (setf (agent-chat--session-requests session)
+        (nconc (agent-chat--session-requests session) (list (cons id request))))
+  (if (agent-chat-selection-p request)
+      (progn
+        (agent-chat-request-enqueue session request)
+        (agent-chat--refresh-session session))
+    (agent-chat--with-archive-warning session
+      (agent-chat-archive-record (agent-chat--session-archive session)
+                                 "permission requested" (map-elt request 'params)))
+    (agent-chat--tool-update session (map-nested-elt request '(params toolCall)))
+    (agent-chat--permission-entry session request)
+    (unless (agent-chat--permission-maybe-bypass session request)
+      (agent-chat-request-enqueue session request))))
+
 (defun agent-chat--incoming-request (session request)
   "Handle an incoming REQUEST using SESSION's explicitly supported capabilities."
-  (let ((client (agent-chat--session-client session))
-        (id (map-elt request 'id)))
-    (if (equal (map-elt request 'method) "session/request_permission")
-        (if (or (not (equal (map-nested-elt request '(params sessionId))
-                           (agent-chat--session-id session)))
-                (not (agent-chat--session-busy session))
-                (agent-chat--session-cancelling session))
-            (acp-send-response
-             :client client :response (acp-make-session-request-permission-response
-                                       :request-id id :cancelled t))
-          (unless (assoc id (agent-chat--session-permissions session))
-            (agent-chat--with-archive-warning session
-              (agent-chat-archive-record (agent-chat--session-archive session)
-                                         "permission requested" (map-elt request 'params)))
-            (setf (agent-chat--session-permissions session)
-                  (append (agent-chat--session-permissions session) (list (cons id request))))
-            (agent-chat--tool-update session (map-nested-elt request '(params toolCall)))
-            (agent-chat--permission-entry session request)
-            (unless (agent-chat--permission-maybe-bypass session request)
-              (agent-chat--permission-auto-enqueue session request))))
-      ;; Unsupported host capabilities were not advertised at initialization.
-      (acp-send-response
-       :client client :response `((:request-id . ,id)
-                                  (:error . ,(acp-make-error
-                                              :code -32601 :message "Client method not supported")))))))
+  (let* ((id (map-elt request 'id))
+         (method (map-elt request 'method))
+         (params (map-elt request 'params))
+         (form (equal method "elicitation/create"))
+         (client (agent-chat--session-client session)))
+    (cl-flet ((reject (code message)
+                (acp-send-response
+                 :client client :response
+                 `((:request-id . ,id) (:error . ,(acp-make-error :code code :message message))))))
+      (cond
+       ((not (or form (equal method "session/request_permission")))
+        (reject -32601 "Client method not supported"))
+       ((or (not (or (integerp id) (stringp id)))
+            (not (and (listp params) (stringp (map-elt params 'sessionId))))
+            (and form (or (map-contains-key params 'requestId)
+                          (not (equal (map-elt params 'mode) "form")))))
+        (reject -32602 "Expected a session-scoped request in a supported mode"))
+       ((or (not (equal (map-elt params 'sessionId) (agent-chat--session-id session)))
+            (not (agent-chat--session-busy session))
+            (agent-chat--session-cancelling session))
+        (acp-send-response
+         :client client :response
+         (if form `((:request-id . ,id) (:result (action . "cancel")))
+           (acp-make-session-request-permission-response :request-id id :cancelled t))))
+       ((assoc id (agent-chat--session-requests session)) nil)
+       ((not form) (agent-chat--add-request session id request))
+       (t (if-let* ((question (agent-chat-selection-from-form params)))
+              (agent-chat--add-request session id question)
+            (reject -32602 "Expected a choice form with supported fields")))))))
 
-(defun agent-chat--respond (session id &optional option-id)
-  "Answer pending permission ID in SESSION with OPTION-ID, or cancel it.
-Only a still-pending request and an exact agent-supplied option are accepted."
-  (when-let* ((request (cdr (assoc id (agent-chat--session-permissions session)))))
-    (when (and option-id
-               (not (seq-find (lambda (item) (equal option-id (map-elt item 'optionId)))
+(defun agent-chat--response (id request answer)
+  "Encode ANSWER to pending REQUEST with ID, cancelling for nil."
+  (if (agent-chat-selection-p request)
+      `((:request-id . ,id)
+        (:result . ,(pcase answer
+                      ('accept `((action . "accept")
+                                 (content . ,(agent-chat-selection-content request))))
+                      ('decline '((action . "decline")))
+                      ('nil '((action . "cancel")))
+                      (_ (user-error "Unknown question response")))))
+    (when (and answer
+               (not (seq-find (lambda (item) (equal answer (map-elt item 'optionId)))
                               (map-nested-elt request '(params options)))))
       (user-error "Unknown permission option"))
-    ;; Remove before delivery: an in-process agent can finish synchronously
-    ;; from its response handler and must not answer this request twice.
-    (setf (agent-chat--session-permissions session)
-          (assoc-delete-all id (agent-chat--session-permissions session)))
+    (acp-make-session-request-permission-response
+     :request-id id :option-id answer :cancelled (not answer))))
+
+(defun agent-chat--respond (session id &optional answer)
+  "Answer pending request ID in SESSION with ANSWER, or cancel it.
+A text choice uses a local ID and starts a new turn only on submission."
+  (when-let* ((entry (assoc id (agent-chat--session-requests session)))
+              (request (cdr entry)))
+    (let* ((local (eq id 'text-choice))
+           (response (unless local (agent-chat--response id request answer)))
+           (reply (when (and local (eq answer 'accept))
+                    (alist-get 'reply (agent-chat-selection-content request)))))
+      ;; Remove before delivery: an in-process agent can finish synchronously
+      ;; from its response handler and must not answer this request twice.
+      (setf (agent-chat--session-requests session)
+            (delq entry (agent-chat--session-requests session)))
+      (condition-case err
+          (cond (response
+                 (acp-send-response :client (agent-chat--session-client session) :response response))
+                (reply
+                 (with-current-buffer (agent-chat--session-buffer session)
+                   (agent-chat--submit agent-chat--state agent-chat--adapter
+                                       reply (agent-chat--session-cwd session)))))
+        (error
+         (if (and (agent-chat--live-p session)
+                  (not (agent-chat--session-cancelling session))
+                  (or local (agent-chat--session-busy session))
+                  (not (assoc id (agent-chat--session-requests session))))
+             (push entry (agent-chat--session-requests session))
+           (agent-chat-request-forget session request))
+         (signal (car err) (cdr err))))
+      (agent-chat-request-forget session request)
+      (when (agent-chat--live-p session)
+        (if (agent-chat-selection-p request)
+            (agent-chat--refresh-session session)
+          (agent-chat--with-archive-warning session
+            (agent-chat-archive-record (agent-chat--session-archive session) "permission decided"
+                                       `((requestId . ,id) (optionId . ,(or answer "cancelled")))))
+          (agent-chat--permission-entry session request (or answer "cancelled")))))))
+
+(defun agent-chat--cancel-requests (session)
+  "Cancel SESSION's pending requests even if the transport has gone away."
+  (dolist (entry (copy-sequence (agent-chat--session-requests session)))
     (condition-case err
-        (acp-send-response
-         :client (agent-chat--session-client session)
-         :response (acp-make-session-request-permission-response
-                    :request-id id :option-id option-id :cancelled (not option-id)))
+        (agent-chat--respond session (car entry))
       (error
-       (push (cons id request) (agent-chat--session-permissions session))
-       (signal (car err) (cdr err))))
-    (agent-chat--permission-auto-forget session request)
-    (when (agent-chat--live-p session)
-      (agent-chat--with-archive-warning session
-        (agent-chat-archive-record (agent-chat--session-archive session) "permission decided"
-                                   `((requestId . ,id) (optionId . ,(or option-id "cancelled")))))
-      (agent-chat--permission-entry session request (or option-id "cancelled")))))
+       ;; Teardown cannot leave controls for an expired turn or prevent
+       ;; cancellation of the other requests on this connection.
+       (setf (agent-chat--session-requests session)
+             (delq entry (agent-chat--session-requests session)))
+       (agent-chat-request-forget session (cdr entry))
+       (message "Could not cancel an Agent Chat request (%s)" (car err))))))
+
+(defun agent-chat--offer-text-choice (session)
+  "Offer explicit choices from SESSION's last completed assistant reply."
+  (when-let* (((not (or agent-chat--queue (agent-chat--session-requests session)
+                        (agent-chat--session-replaying session))))
+              (last (car (last (agent-chat--state-history agent-chat--state))))
+              ((eq (plist-get last :role) 'assistant))
+              (question (agent-chat-selection-from-text (plist-get last :text))))
+    (agent-chat--add-request session 'text-choice question)
+    t))
 
 (defun agent-chat--finish-turn (session event &optional disconnected codex-turn-id)
   "Finish SESSION's active turn with EVENT when its prompts have settled.
@@ -3333,7 +3413,7 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
                            (equal (plist-get event :stop-reason) "end_turn")
                            (not (agent-chat--session-cancelling session)))))
           (when normal (agent-chat--remember-open-tools session))
-          ;; Close the turn before answering approvals: in-process clients may
+          ;; Close the turn before cancelling requests.  In-process clients may
           ;; invoke completion again synchronously from their response handler.
           (setf (agent-chat--session-busy session) nil
                 (agent-chat--session-cancelling session) nil
@@ -3342,8 +3422,7 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
             (agent-chat--queue-pause
              (or (plist-get event :text) (plist-get event :stop-reason)
                  "Turn stopped")))
-          (dolist (entry (copy-sequence (agent-chat--session-permissions session)))
-            (ignore-errors (agent-chat--respond session (car entry))))
+          (agent-chat--cancel-requests session)
           (agent-chat--with-archive-warning session
             (agent-chat--record-image-origins session))
           (agent-chat--with-archive-warning session
@@ -3354,7 +3433,8 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
           (agent-chat--queue-changed)
           (when normal
             (agent-chat--queue-schedule)
-            (agent-chat-prompt-suggestions--schedule session codex-turn-id))
+            (unless (and emit (agent-chat--offer-text-choice session))
+              (agent-chat-prompt-suggestions--schedule session codex-turn-id)))
           (agent-chat--archive-flush session))))))
 
 (defun agent-chat--cancel-turn (session)
@@ -3362,8 +3442,7 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
   (when (and (agent-chat--live-p session) (agent-chat--session-busy session)
              (not (agent-chat--session-cancelling session)))
     (setf (agent-chat--session-cancelling session) t)
-    (dolist (entry (copy-sequence (agent-chat--session-permissions session)))
-      (agent-chat--respond session (car entry)))
+    (agent-chat--cancel-requests session)
     (acp-send-notification
      :client (agent-chat--session-client session)
      :notification (acp-make-session-cancel-notification
@@ -3391,6 +3470,7 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
          (blocks (agent-chat--prompt-content prompt)))
     (when handoff
       (agent-chat-archive-check-handoff handoff (agent-chat--session-cwd session)))
+    (agent-chat--respond session 'text-choice)
     (agent-chat-prompt-suggestions--clear)
     (setf (agent-chat--session-busy session) t
           (agent-chat--session-tools session) nil
@@ -3453,9 +3533,8 @@ CODEX-TURN-ID identifies the completed Codex turn for prompt suggestions."
       (when-let* ((watch (agent-chat--activity-watching activity)))
         (funcall (if (eq watch t) #'codex-acp-watch-background watch)
                  (agent-chat--session-client session) nil)))
-    (agent-chat--permission-auto-forget session)
-    (dolist (entry (copy-sequence (agent-chat--session-permissions session)))
-      (ignore-errors (agent-chat--respond session (car entry))))
+    (agent-chat-request-forget session)
+    (agent-chat--cancel-requests session)
     (when (and (agent-chat--session-busy session) (agent-chat--session-id session)
                (not (agent-chat--session-cancelling session)))
       (ignore-errors
@@ -3506,7 +3585,7 @@ With BACKEND-ONLY, show the agent's mode independently of frontend bypass."
        (or (null agent-chat--session)
            (and (not (agent-chat--session-stopped agent-chat--session))
                 (eq (agent-chat--session-phase agent-chat--session) 'ready)
-                (not (agent-chat--session-permissions agent-chat--session))
+                (not (agent-chat--session-requests agent-chat--session))
                 (not (agent-chat--session-cancelling agent-chat--session))))))
 
 (defun agent-chat--stop-spinner ()
@@ -3563,11 +3642,17 @@ execution; the draft header displays the pending queue."
     (concat
      (let ((session agent-chat--session))
        (cond
-        ((and session (agent-chat--session-permissions session))
-         (propertize
-          (label "?" (format "Approval %d" (length (agent-chat--session-permissions session)))
-                 '(warning bold))
-          'help-echo "Press C-c C-p to reopen the permission menu"))
+        ((and session (agent-chat--session-requests session))
+         (let* ((pending (agent-chat--session-requests session))
+                (questions (cl-count-if #'agent-chat-selection-p pending :key #'cdr))
+                (kind (cond ((zerop questions) "Approval")
+                            ((= questions (length pending)) "Question")
+                            (t "Request"))))
+           (propertize
+            (label "?" (format "%s %d" kind (length pending)) '(warning bold))
+            'help-echo (if (zerop questions)
+                           "Press C-c C-p to reopen the permission menu"
+                         "Press C-c C-p to reopen pending requests"))))
         ((and session (agent-chat--session-cancelling session))
          (label "■" "Cancelling" '(warning bold)))
         ((and session (not (eq (agent-chat--session-phase session) 'ready)))
@@ -3991,7 +4076,7 @@ Use C-+ or C-= to enlarge and C-- to shrink."
     (define-key map (kbd "?") #'agent-chat-help)
     (define-key map (kbd "C-c ?") #'agent-chat-help)
     (define-key map (kbd "C-c C-c") #'agent-chat-interrupt)
-    (define-key map (kbd "C-c C-p") #'agent-chat-permissions)
+    (define-key map (kbd "C-c C-p") #'agent-chat-requests)
     (define-key map (kbd "C-c C-v") #'agent-chat-preview-image)
     map))
 
@@ -4029,7 +4114,7 @@ Use C-+ or C-= to enlarge and C-- to shrink."
                      ("C-c ?" . agent-chat-help)
                      ("C-c RET" . agent-chat-set-option)
                      ("C-c <return>" . agent-chat-set-option)
-                     ("C-c C-p" . agent-chat-permissions)
+                     ("C-c C-p" . agent-chat-requests)
                      ("C-c C-n" . agent-chat-new)
                      ("C-c C-f" . agent-chat-fork)
                      ("C-c C-r" . agent-chat-rename-session)
@@ -4869,7 +4954,7 @@ An active selection defers message refresh until the next ordinary command."
            (eq (agent-chat--state-status agent-chat--state) 'running)
            (get-buffer-window (current-buffer) t)
            (not (and agent-chat--session
-                     (agent-chat--session-permissions agent-chat--session))))
+                     (agent-chat--session-requests agent-chat--session))))
       (let ((delay (- (+ agent-chat--render-finished-at
                          (max agent-chat-stream-refresh-interval
                               (* 2 agent-chat--render-duration)))
@@ -6022,7 +6107,7 @@ Keep the original draft, queue and permissions in their owning conversation."
          (not (file-remote-p (agent-chat--session-cwd session)))
          (not (agent-chat--session-busy session))
          (not (agent-chat--session-cancelling session))
-         (not (agent-chat--session-permissions session))
+         (not (agent-chat--session-requests session))
          (not agent-chat--queue))))
 
 (defun agent-chat--handoff-target-p (agent config scope)
@@ -6213,7 +6298,7 @@ STARTUP is an action plist.  Pickers and forks display after completion."
           (not (eq (agent-chat--session-phase session) 'ready))
           (not (agent-chat--session-id session)))
       "Wait for the session to be ready")
-     ((agent-chat--session-permissions session) "Resolve pending approvals first")
+     ((agent-chat--session-requests session) "Resolve pending requests first")
      (agent-chat--handoff-pending "Wait for the handoff to finish")
      ((agent-chat-archive-undelivered-handoff (agent-chat--session-archive session))
       "Send the pending handoff first")
@@ -6495,99 +6580,11 @@ Retry a failed load by ID.  Use `agent-chat-new' for a new conversation."
                (agent-chat--load-startup-session session)
              (agent-chat--new-session session))))))))
 
-(defvar agent-chat--permission-auto-queue nil
-  "Arrival-ordered (SESSION . REQUEST) pairs not yet shown automatically.")
-(defvar agent-chat--permission-auto-timer nil)
-
-(defun agent-chat--permission-auto-forget (session &optional request)
-  "Forget SESSION's REQUEST, or all its requests when REQUEST is nil.
-Also discard stale requests and release the idle timer when nothing remains."
-  (setq agent-chat--permission-auto-queue
-        (cl-delete-if
-         (lambda (entry)
-           (or (not (agent-chat--permission-pending-p (car entry) (cdr entry)))
-               (and (eq session (car entry))
-                    (or (null request) (eq request (cdr entry))))))
-         agent-chat--permission-auto-queue))
-  (unless agent-chat--permission-auto-queue
-    (when (timerp agent-chat--permission-auto-timer)
-      (cancel-timer agent-chat--permission-auto-timer))
-    (setq agent-chat--permission-auto-timer nil)))
-
-(defun agent-chat--permission-auto-enqueue (session request)
-  "Arrange to show SESSION's pending REQUEST once the editor is idle."
-  (when (and (agent-chat--permission-pending-p session request)
-             (not (cl-find-if (lambda (entry)
-                               (and (eq session (car entry)) (eq request (cdr entry))))
-                             agent-chat--permission-auto-queue)))
-    (setq agent-chat--permission-auto-queue
-          (append agent-chat--permission-auto-queue (list (cons session request))))
-    (unless (timerp agent-chat--permission-auto-timer)
-      (setq agent-chat--permission-auto-timer
-            (run-with-idle-timer 0.15 t #'agent-chat--permission-auto-show)))))
-
-(defun agent-chat--permission-auto-show ()
-  "Show a new approval for the selected Agent Chat window once input is safe."
-  (agent-chat--permission-auto-forget nil)
-  ;; Transient and other modal UIs own an overriding keymap.  Waiting for
-  ;; another idle period avoids changing what already-typed keys will do.
-  (when (and agent-chat--permission-auto-queue
-             (not (or (active-minibuffer-window) overriding-terminal-local-map
-                      overriding-local-map executing-kbd-macro (input-pending-p))))
-    (when-let* ((entry (cl-find-if
-                       (lambda (entry)
-                         (agent-chat--approval-context-p (car entry)))
-                       agent-chat--permission-auto-queue)))
-      (pcase-let ((`(,session . ,request) entry))
-        (agent-chat--permission-auto-forget session request)
-        ;; Background requests stay queued.  Consume a notification before
-        ;; opening its menu: dismissal or a display error must not prompt again.
-        ;; C-c C-p can reopen it; display failure never answers the approval.
-        (condition-case err
-            (with-current-buffer (agent-chat--session-buffer session)
-              (agent-chat--permission-request-menu session request))
-          (error (message "Approval popup failed: %s; use C-c C-p to reopen"
-                          (error-message-string err))))))))
-
-(defun agent-chat--approval-context-p (session &optional window)
-  "Whether SESSION is selected, in WINDOW when specified."
-  (and (eq (agent-chat--conversation-buffer (window-buffer (selected-window)))
-           (agent-chat--session-buffer session))
-       (or (null window) (eq (selected-window) window))
-       (eq (frame-visible-p (selected-frame)) t)))
-
-(defun agent-chat--approval-require-context (session)
-  "Refuse a menu action outside SESSION's selected Agent Chat window."
-  (unless (agent-chat--approval-context-p
-           session (and (transient-active-prefix 'agent-chat--approval-menu)
-                        (plist-get (transient-scope 'agent-chat--approval-menu) :window)))
-    (when (transient-active-prefix 'agent-chat--approval-menu)
-      (transient--emergency-exit :agent-chat-window-deselected))
-    (user-error "Select the requesting Agent Chat window; use C-c C-p to reopen approvals")))
-
-(defun agent-chat--approval-clear-window-hooks ()
-  "Stop tracking the window that owns the approval menu."
-  (remove-hook 'window-selection-change-functions #'agent-chat--approval-check-window)
-  (remove-hook 'window-buffer-change-functions #'agent-chat--approval-check-window)
-  (remove-hook 'post-command-hook #'agent-chat--approval-check-window)
-  (remove-hook 'transient-exit-hook #'agent-chat--approval-clear-window-hooks))
-
-(defun agent-chat--approval-check-window (&rest _)
-  "Defer the active approval menu when its Agent Chat window loses selection."
-  (when (transient-active-prefix 'agent-chat--approval-menu)
-    (let ((scope (transient-scope 'agent-chat--approval-menu)))
-      (unless (agent-chat--approval-context-p
-               (plist-get scope :session) (plist-get scope :window))
-        ;; Like agent-shell-permission-transient, remove the overriding map
-        ;; immediately.  Transient's public quit commands only work as suffixes.
-        (transient--emergency-exit :agent-chat-window-deselected)
-        (message "Agent Chat approval deferred; use C-c C-p to reopen")))))
-
 (defun agent-chat--permission-menu-children (_children)
   "Build numbered choices from the current permission popup's scope."
   (let* ((scope (transient-scope 'agent-chat--permission-menu))
          (choices (plist-get scope :choices))
-         (digits (length (number-to-string (length choices))))
+         (count (length choices))
          (index 0))
     (transient-parse-suffixes
      'agent-chat--permission-menu
@@ -6595,11 +6592,7 @@ Also discard stale requests and release the idle timer when nothing remains."
       (when-let* ((detail (plist-get scope :detail))) (list detail))
       (mapcar
        (lambda (choice)
-         ;; Use equal-width sequences for 10+ choices so "1" cannot shadow
-         ;; "1 0".  Commands are closures, never code supplied by the agent.
-         (list (string-join
-                (mapcar #'char-to-string
-                        (string-to-list (format (format "%%0%dd" digits) (cl-incf index)))) " ")
+         (list (agent-chat-request-number-key (cl-incf index) count)
                (car choice) (cdr choice)))
        choices)))))
 
@@ -6615,15 +6608,9 @@ Also discard stale requests and release the idle timer when nothing remains."
   (transient-setup 'agent-chat--permission-menu nil nil
                    :scope (list :title title :choices choices :detail detail)))
 
-(defun agent-chat--permission-pending-p (session request)
-  "Whether SESSION still owns this exact pending REQUEST."
-  (and (agent-chat--live-p session)
-       (eq request (cdr (assoc (map-elt request 'id)
-                              (agent-chat--session-permissions session))))))
-
 (defun agent-chat--permission-decide (session request option-id)
   "Answer REQUEST in SESSION with OPTION-ID, rejecting stale popup actions."
-  (unless (agent-chat--permission-pending-p session request)
+  (unless (agent-chat-request-pending-p session request)
     (user-error "This approval is no longer pending"))
   (with-current-buffer (agent-chat--session-buffer session)
     (agent-chat--respond session (map-elt request 'id) option-id)))
@@ -6654,10 +6641,11 @@ This includes turn-scoped directory grants for explicit approval."
   "Answer REQUEST if SESSION has bypass enabled; return non-nil on success.
 Missing allow_once options stay pending.  Delivery failure disables bypass,
 records the failure and leaves the restored request for manual approval."
-  (when-let* (((agent-chat--permission-bypass-p session))
+  (when-let* (((not (agent-chat-selection-p request)))
+              ((agent-chat--permission-bypass-p session))
               ((agent-chat--session-busy session))
               ((not (agent-chat--session-cancelling session)))
-              ((agent-chat--permission-pending-p session request))
+              ((agent-chat-request-pending-p session request))
               (option (agent-chat--permission-allow-once request))
               ;; Access to another directory always requires an explicit grant.
               ((not (member (map-elt option 'optionId) '("allow-directory-turn" "allow-directory"))))
@@ -6677,7 +6665,7 @@ records the failure and leaves the restored request for manual approval."
   "Toggle bypass for SESSION, checking an optional menu REQUEST is current."
   (unless (and session (agent-chat--live-p session))
     (user-error "No active agent session"))
-  (when (and request (not (agent-chat--permission-pending-p session request)))
+  (when (and request (not (agent-chat-request-pending-p session request)))
     (user-error "This approval is no longer pending"))
   (if (agent-chat--permission-bypass-p session)
       (progn
@@ -6694,13 +6682,14 @@ records the failure and leaves the restored request for manual approval."
       (unless (and (agent-chat--live-p session)
                    (eq (agent-chat--session-phase session) 'ready)
                    (not (agent-chat--session-cancelling session))
-                   (or (null request) (agent-chat--permission-pending-p session request)))
+                   (or (null request) (agent-chat-request-pending-p session request)))
         (user-error "Session or approval changed; reopen the permission menu"))
       (with-current-buffer (agent-chat--session-buffer session)
         (setq agent-chat--permission-bypass-session session))
-      (dolist (entry (copy-sequence (agent-chat--session-permissions session)))
-        (unless (agent-chat--permission-maybe-bypass session (cdr entry))
-          (agent-chat--permission-auto-enqueue session (cdr entry))))
+      (dolist (entry (copy-sequence (agent-chat--session-requests session)))
+        (unless (or (agent-chat-selection-p (cdr entry))
+                    (agent-chat--permission-maybe-bypass session (cdr entry)))
+          (agent-chat-request-enqueue session (cdr entry))))
       (agent-chat--refresh-session session))))
 
 (defun agent-chat-toggle-permission-bypass ()
@@ -6722,7 +6711,7 @@ records the failure and leaves the restored request for manual approval."
 
 (defun agent-chat--approval-heading (session request tool &optional full)
   "Describe SESSION's REQUEST and TOOL in compact fields, or FULL width."
-  (let* ((pending (agent-chat--session-permissions session))
+  (let* ((pending (agent-chat--session-requests session))
          (index (cl-position request pending :key #'cdr :test #'eq))
          (input (map-elt tool 'rawInput))
          (input-map (and (or (listp input) (hash-table-p input)) input))
@@ -6751,7 +6740,7 @@ records the failure and leaves the restored request for manual approval."
   "Build suffixes for REQUEST's advertised options in SESSION.
 Shortcut keys follow option kinds; responses always carry the exact option ID."
   (let* ((options (append (map-nested-elt request '(params options)) nil))
-         (digits (length (number-to-string (length options))))
+         (count (length options))
          (index 0) used)
     (mapcar
      (lambda (option)
@@ -6761,142 +6750,108 @@ Shortcut keys follow option kinds; responses always carry the exact option ID."
                                  ("reject_once" . "d") ("reject_always" . "X"))))))
          (cl-incf index)
          (when (or (null key) (member key used))
-           (setq key (concat "o " (string-join
-                                  (mapcar #'char-to-string
-                                          (string-to-list
-                                           (format (format "%%0%dd" digits) index))) " "))))
+           (setq key (concat "o " (agent-chat-request-number-key index count))))
          (push key used)
          (list key (or (map-elt option 'name) id)
                (lambda () (interactive)
-                 (agent-chat--approval-require-context session)
+                 (agent-chat-request-require-context session)
                  (agent-chat--permission-decide session request id)))))
      options)))
 
-(defun agent-chat--approval-cycle (session request offset)
-  "Open the pending approval OFFSET positions from REQUEST in SESSION."
-  (agent-chat--approval-require-context session)
-  (unless (agent-chat--permission-pending-p session request)
-    (user-error "This approval is no longer pending"))
-  (let* ((pending (agent-chat--session-permissions session))
-         (index (cl-position request pending :key #'cdr :test #'eq)))
-    (agent-chat--permission-request-menu
-     session (cdr (nth (mod (+ index offset) (length pending)) pending)))))
-
 (defun agent-chat--approval-inspect (session request tool)
   "Show full REQUEST and TOOL details without deciding SESSION's approval."
-  (agent-chat--approval-require-context session)
-  (unless (agent-chat--permission-pending-p session request)
-    (user-error "This approval is no longer pending"))
-  (let ((buffer (get-buffer-create
-                 (format "*Agent Chat Approval: %s · %s*"
-                         (buffer-name (agent-chat--session-buffer session))
-                         (map-elt request 'id)))))
-    (with-current-buffer buffer
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (insert (agent-chat--approval-heading session request tool t)
-                "\n\n" (or (map-elt tool 'title) "Tool")
-                "\n\n" (agent-chat--tool-detail tool)
-                "\n\nC-c C-p: Return to this approval    q: Close details\n")
-        (goto-char (point-min))
-        (special-mode)
-        (use-local-map (copy-keymap (current-local-map)))
-        (local-set-key
-         (kbd "C-c C-p")
-         (lambda () (interactive)
-           (unless (agent-chat--permission-pending-p session request)
-             (user-error "This approval is no longer pending"))
-           (agent-chat-view-select-prompt (agent-chat--session-buffer session))
-           (agent-chat--permission-request-menu session request)))))
-    (pop-to-buffer buffer)))
+  (agent-chat-request-inspect
+   session request
+   (format "*Agent Chat Approval: %s %s*"
+           (buffer-name (agent-chat--session-buffer session)) (map-elt request 'id))
+   (concat (agent-chat--approval-heading session request tool t)
+           "\n\n" (or (map-elt tool 'title) "Tool")
+           "\n\n" (agent-chat--tool-detail tool))))
 
-(defun agent-chat--approval-display (buffer _alist)
-  "Display BUFFER below the requesting conversation's message/draft pair."
-  (let* ((scope (transient-scope 'agent-chat--approval-menu))
-         (origin (plist-get scope :window))
-         (window-combination-limit t)
-         (window-min-height 2))
-    (unless (agent-chat--approval-context-p (plist-get scope :session) origin)
-      (user-error "The requesting Agent Chat window is no longer selected"))
-    ;; Splitting either pane splits the whole atomic pair.  Let a failed
-    ;; split signal instead of letting display-buffer reuse a neighbor.
-    (let ((panel (split-window origin nil 'below)))
-      (display-buffer-record-window 'window panel buffer)
-      (set-window-buffer panel buffer)
-      (set-window-dedicated-p panel t)
-      panel)))
-
-;; Compact Transient layout with Codex-style approval keys.
-(transient-define-prefix agent-chat--approval-menu ()
-  "Inspect and respond to an approval.  Closing makes no decision."
-  :display-action '(agent-chat--approval-display)
-  [(:info (lambda () (plist-get (transient-scope) :heading)) :format "%d")]
-  [["Respond" :class transient-column :setup-children
-    (lambda (_) (transient-parse-suffixes
-                 'agent-chat--approval-menu
-                 (plist-get (transient-scope) :respond)))]
-   ["Requests" :class transient-column :setup-children
-    (lambda (_) (transient-parse-suffixes
-                 'agent-chat--approval-menu
-                 (plist-get (transient-scope) :queue)))]
-   ["Inspect" :class transient-column :setup-children
-    (lambda (_) (transient-parse-suffixes
-                 'agent-chat--approval-menu
-                 (plist-get (transient-scope) :inspect)))]])
-
-(defun agent-chat--permission-request-menu (session request)
-  "Show SESSION's pending REQUEST with its exact advertised options."
-  (unless (agent-chat--permission-pending-p session request)
-    (user-error "This approval is no longer pending"))
-  (agent-chat--approval-require-context session)
+(defun agent-chat--approval-menu-content (session request)
+  "Return the permission actions and details for REQUEST in SESSION."
   (let* ((tool (map-nested-elt request '(params toolCall)))
          (tool (or (alist-get (map-elt tool 'toolCallId) (agent-chat--session-tools session)
                               nil nil #'equal) tool)))
-    (transient-setup
-     'agent-chat--approval-menu nil nil
-     :scope
-     (list :session session :request request :window (selected-window)
-           :heading (agent-chat--approval-heading session request tool)
-           :respond (append (agent-chat--approval-responses session request)
-                            (when (or (agent-chat--permission-bypass-p session)
-                                      (agent-chat--permission-allow-once request))
-                              (list (list "!" (if (agent-chat--permission-bypass-p session)
-                                                  "Restore prompts" "Bypass session")
-                                          (lambda () (interactive)
-                                            (agent-chat--approval-require-context session)
-                                            (agent-chat--permission-toggle-bypass session request)))))
-                            (list (list "x" "Cancel request"
-                                        (lambda () (interactive)
-                                          (agent-chat--approval-require-context session)
-                                          (agent-chat--permission-decide session request nil)))))
-           :queue (append
-                   (when (length> (agent-chat--session-permissions session) 1)
-                     (list (list "p" "Previous" (lambda () (interactive)
-                                                (agent-chat--approval-cycle session request -1))
-                                 :transient t)
-                           (list "N" "Next" (lambda () (interactive)
-                                            (agent-chat--approval-cycle session request 1))
-                                 :transient t)))
-                   (list (list "q" "Defer" #'transient-quit-one)))
-           :inspect (list (list "v" "View details / diff"
+    (list :heading (agent-chat--approval-heading session request tool)
+          :respond
+          (append (agent-chat--approval-responses session request)
+                  (when (or (agent-chat--permission-bypass-p session)
+                            (agent-chat--permission-allow-once request))
+                    (list (list "!" (if (agent-chat--permission-bypass-p session)
+                                        "Restore prompts" "Bypass session")
                                 (lambda () (interactive)
-                                  (agent-chat--approval-inspect session request tool))))))
-    (agent-chat--permission-auto-forget session request)
-    (when (transient-active-prefix 'agent-chat--approval-menu)
-      (add-hook 'window-selection-change-functions #'agent-chat--approval-check-window)
-      (add-hook 'window-buffer-change-functions #'agent-chat--approval-check-window)
-      (add-hook 'post-command-hook #'agent-chat--approval-check-window)
-      (add-hook 'transient-exit-hook #'agent-chat--approval-clear-window-hooks))))
+                                  (agent-chat-request-require-context session)
+                                  (agent-chat--permission-toggle-bypass session request)))))
+                  (list (list "x" "Cancel request"
+                              (lambda () (interactive)
+                                (agent-chat-request-require-context session)
+                                (agent-chat--permission-decide session request nil)))))
+          :inspect (list (list "v" "View details / diff"
+                               (lambda () (interactive)
+                                 (agent-chat--approval-inspect session request tool)))))))
 
-(defun agent-chat-permissions ()
-  "Inspect and answer pending approvals in a Transient popup.
-Closing the popup leaves requests pending; cancellation is an explicit choice."
+(defun agent-chat--selection-menu-content (session question)
+  "Build the choice and reply actions for QUESTION in SESSION."
+  (let* ((pending (agent-chat--session-requests session))
+         (id (car (rassq question pending)))
+         (local (eq id 'text-choice))
+         (owner (agent-chat--session-buffer session))
+         (heading (format "%s %d/%d  %s"
+                          (if local "Reply" "Question")
+                          (1+ (cl-position question pending :key #'cdr :test #'eq))
+                          (length pending) (buffer-local-value 'agent-chat--label owner))))
+    (cl-labels ((submit-label ()
+                  (cond ((not local) "Submit")
+                        ((agent-chat-selection-ready-p question)
+                         (format "Send “%s”" (alist-get 'reply (agent-chat-selection-content question))))
+                        (t "Send reply")))
+                (answer (action)
+                  (agent-chat-request-check session question)
+                  (with-current-buffer owner
+                    (when (and action
+                               (or (agent-chat--session-cancelling session)
+                                   (if local
+                                       (or agent-chat--queue (agent-chat--session-busy session))
+                                     (not (agent-chat--session-busy session)))))
+                      (user-error "The conversation has changed"))
+                    (agent-chat--respond session id action))))
+      (list :heading (concat (propertize heading 'face 'transient-heading) "\n"
+                             (truncate-string-to-width (agent-chat-selection-message question)
+                                                       (window-body-width) nil nil "…"))
+            :choices (agent-chat-selection-choices session question)
+            :respond (append
+                      (list (list "RET" (lambda () (interactive) (answer 'accept))
+                                  :description #'submit-label
+                                  :inapt-if-not (lambda () (agent-chat-selection-ready-p question))))
+                      (unless local
+                        (list (list "d" "Decline" (lambda () (interactive) (answer 'decline)))))
+                      (list (list "x" (if local "Dismiss" "Cancel request")
+                                  (lambda () (interactive) (answer nil)))))
+            :inspect (list (list "v" "View choices"
+                                 (lambda () (interactive)
+                                   (agent-chat-request-inspect
+                                    session question
+                                    (format "*Agent Chat Question: %s %s*" (buffer-name owner) id)
+                                    (agent-chat-selection-details question)))))))))
+
+(defun agent-chat--request-menu-content (session request)
+  "Build the popup for SESSION's pending REQUEST."
+  (if (agent-chat-selection-p request)
+      (agent-chat--selection-menu-content session request)
+    (agent-chat--approval-menu-content session request)))
+
+(defun agent-chat-requests ()
+  "Inspect and answer pending questions and approvals in arrival order.
+Closing the popup leaves requests pending.  Cancellation is explicit."
   (interactive)
   (agent-chat--with-conversation
     (let* ((session agent-chat--session)
-           (pending (and session (agent-chat--session-permissions session))))
-      (unless pending (user-error "No pending approvals"))
-      (agent-chat--permission-request-menu session (cdar pending)))))
+           (pending (and session (agent-chat--session-requests session))))
+      (unless pending (user-error "No pending requests"))
+      (agent-chat-request-show session (cdar pending)))))
+
+(defalias 'agent-chat-permissions #'agent-chat-requests)
 
 (defun agent-chat-insert-file (file)
   "Insert a reference to FILE into the native prompt."
@@ -6922,7 +6877,7 @@ Closing the popup leaves requests pending; cancellation is an explicit choice."
     ("quota" "Show account quota" agent-chat-quota-show)
     ("skill" "Insert an available skill" agent-chat-insert-skill)
     ("mention" "Insert a file reference" agent-chat-insert-file)
-    ("approvals" "Answer a pending approval" agent-chat-permissions)
+    ("approvals" "Answer a pending request" agent-chat-requests)
     ("interrupt" "Interrupt the active turn" agent-chat-interrupt)
     ("continue" "Continue the interrupted task" agent-chat-continue)
     ("queue" "Manage queued prompts" agent-chat-queue)
@@ -7321,7 +7276,7 @@ Explicitly typed unavailable commands must still fail locally."
       ('agent-chat-set-permission-mode (agent-chat--help-setting-available-p "mode"))
       ('agent-chat-set-option (agent-chat--help-setting-available-p))
       ('agent-chat-continue (agent-chat--continue-ready-p))
-      ('agent-chat-permissions (and session (agent-chat--session-permissions session)))
+      ('agent-chat-requests (and session (agent-chat--session-requests session)))
       (_ t))))
 
 (defun agent-chat--capability-rows (session)
@@ -7541,15 +7496,15 @@ Return (LABEL STATUS DETAIL) rows.  Never start a request to test a feature."
      :inapt-if-not (lambda () (agent-chat--with-conversation
                                (agent-chat--reconnect-startup agent-chat--session))))
     ("a" "Authenticate" agent-chat-authenticate :if agent-chat--authentication-available-p)]
-   ["Permissions"
+   ["Requests / permissions"
     ("P" (lambda () (agent-chat--with-conversation
-                      (format "Pending approvals: %d"
+                      (format "Pending requests: %d"
                               (length (and agent-chat--session
-                                           (agent-chat--session-permissions agent-chat--session))))))
-     agent-chat-permissions
+                                           (agent-chat--session-requests agent-chat--session))))))
+     agent-chat-requests
      :inapt-if-not (lambda () (agent-chat--with-conversation
                                (and agent-chat--session (agent-chat--live-p agent-chat--session)
-                                    (agent-chat--session-permissions agent-chat--session)))))
+                                    (agent-chat--session-requests agent-chat--session)))))
     ("p" (lambda () (agent-chat--with-conversation
                       (truncate-string-to-width
                        (format "Mode: %s"
