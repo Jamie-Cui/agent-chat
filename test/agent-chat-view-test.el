@@ -9,7 +9,7 @@
      (unwind-protect
          (progn
            (with-current-buffer second
-             (agent-chat-mode)
+             (agent-chat-prompt-mode)
              (agent-chat--attach (agent-chat--state-create) nil "Second")
              (insert "Second draft"))
            ,@body)
@@ -25,7 +25,7 @@
     (agent-chat-view-hide history)
     (should (eq (agent-chat-owner messages) owner))
     (with-temp-buffer
-      (agent-chat-history-mode)
+      (agent-chat-view-mode)
       (setq agent-chat--owner (generate-new-buffer " *dead-owner*"))
       (kill-buffer agent-chat--owner)
       (should-not (agent-chat-owner))

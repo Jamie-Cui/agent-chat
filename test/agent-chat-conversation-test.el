@@ -284,17 +284,17 @@
   (agent-chat-native-with-view
     (dolist (key '("C-c C-c" "C-c ?" "C-c C-p" "C-c C-n" "C-c C-f" "C-c RET" "C-c C-y"
                    "C-c C-j" "C-c C-q" "C-c C-s" "C-c C-w"))
-      (should (eq (lookup-key agent-chat-mode-map (kbd key))
-                  (lookup-key agent-chat-history-mode-map (kbd key)))))
-    (should (eq (lookup-key agent-chat-mode-map (kbd "C-c C-f")) #'agent-chat-fork))
+      (should (eq (lookup-key agent-chat-prompt-mode-map (kbd key))
+                  (lookup-key agent-chat-view-mode-map (kbd key)))))
+    (should (eq (lookup-key agent-chat-prompt-mode-map (kbd "C-c C-f")) #'agent-chat-fork))
     (dolist (window (list prompt history))
       (with-selected-window window
         (should (eq (key-binding (kbd "C-c C-f")) #'agent-chat-fork))
         (should (eq (key-binding (kbd "C-c C-q")) #'agent-chat-queue))
         (should (eq (key-binding (kbd "C-c C-s")) #'agent-chat-queue-steer-next))
         (should (eq (key-binding (kbd "C-c C-w")) #'agent-chat-change-workspace))))
-    (should (eq (lookup-key agent-chat-history-mode-map (kbd "TAB")) #'agent-chat-history-toggle-fold))
-    (should (eq (lookup-key agent-chat-mode-map (kbd "TAB")) #'completion-at-point))
+    (should (eq (lookup-key agent-chat-view-mode-map (kbd "TAB")) #'agent-chat-history-toggle-fold))
+    (should (eq (lookup-key agent-chat-prompt-mode-map (kbd "TAB")) #'completion-at-point))
     (with-current-buffer source
       (should-error (agent-chat-interrupt) :type 'user-error)
       (should-error (agent-chat-queue-clear) :type 'user-error))))
@@ -497,7 +497,7 @@
     (let* ((session (agent-chat-conversation-test-session owner))
            (context (cons owner session)))
       (with-current-buffer source
-        (agent-chat-mode)
+        (agent-chat-prompt-mode)
         (agent-chat--attach (agent-chat--state-create) nil "Second")
         (agent-chat-conversation-test-session source)
         (setq agent-chat--queue-paused "Paused" agent-chat--queue '((:id second :draft "second"))))

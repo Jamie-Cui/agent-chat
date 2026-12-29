@@ -143,7 +143,7 @@
     (dolist (buffer (buffer-list))
       (when (and (buffer-live-p buffer) (not (eq buffer excluded-buffer))
                  (provided-mode-derived-p (buffer-local-value 'major-mode buffer)
-                                          'agent-chat-mode))
+                                          'agent-chat-prompt-mode))
         (with-current-buffer buffer
           (setq agent-chat-mode-line--counted (agent-chat-mode-line--contribution))
           (cl-incf (aref entry 0))
@@ -178,14 +178,14 @@ Connection callbacks have ARGUMENTS and may run outside their composer.
 Ordinary streaming publishes have none and rarely affect the indicator."
   (when (and agent-chat-mode-line-mode
              (or arguments
-                 (not (derived-mode-p 'agent-chat-mode))
+                 (not (derived-mode-p 'agent-chat-prompt-mode))
                  (not (equal agent-chat-mode-line--counted
                              (agent-chat-mode-line--contribution)))))
     (agent-chat-mode-line--refresh)))
 
 (defun agent-chat-mode-line--leave-buffer-h ()
   "Exclude a composer before it is killed or changes major mode."
-  (when (derived-mode-p 'agent-chat-mode)
+  (when (derived-mode-p 'agent-chat-prompt-mode)
     (setq agent-chat-mode-line--counted nil)
     (agent-chat-mode-line--refresh (current-buffer))))
 
@@ -203,7 +203,7 @@ Ordinary streaming publishes have none and rarely affect the indicator."
     (setq agent-chat-mode-line--installed t)
     (dolist (function agent-chat-mode-line--update-functions)
       (advice-add function :after #'agent-chat-mode-line--refresh-h))
-    (add-hook 'agent-chat-mode-hook #'agent-chat-mode-line--refresh-h)
+    (add-hook 'agent-chat-prompt-mode-hook #'agent-chat-mode-line--refresh-h)
     (add-hook 'kill-buffer-hook #'agent-chat-mode-line--leave-buffer-h)
     (add-hook 'change-major-mode-hook #'agent-chat-mode-line--leave-buffer-h)
     (unless (listp global-mode-string) (setq global-mode-string (list global-mode-string)))
@@ -218,7 +218,7 @@ Ordinary streaming publishes have none and rarely affect the indicator."
           agent-chat-mode-line--entry nil)
     (dolist (function agent-chat-mode-line--update-functions)
       (advice-remove function #'agent-chat-mode-line--refresh-h))
-    (remove-hook 'agent-chat-mode-hook #'agent-chat-mode-line--refresh-h)
+    (remove-hook 'agent-chat-prompt-mode-hook #'agent-chat-mode-line--refresh-h)
     (remove-hook 'kill-buffer-hook #'agent-chat-mode-line--leave-buffer-h)
     (remove-hook 'change-major-mode-hook #'agent-chat-mode-line--leave-buffer-h)
     (setq global-mode-string (delq 'agent-chat-mode-line--mode-line global-mode-string))

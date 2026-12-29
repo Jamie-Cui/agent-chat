@@ -32,7 +32,7 @@
 
 (ert-deftest consult-agent-chat-status-shows-title-instead-of-buffer-columns ()
   (with-temp-buffer
-    (setq mode-name "Agent/Chat"
+    (setq mode-name "Agent/Prompt"
           agent-chat--state (agent-chat--state-create :status 'running)
           agent-chat--session (agent-chat--session-create :phase 'ready :title "Project\n summary"))
     (cl-letf (((symbol-function 'marginalia-annotate-buffer)
@@ -41,7 +41,7 @@
         (let* ((annotation (consult-agent-chat-buffer--annotate (buffer-name)))
                (status "Running"))
           (should (string-prefix-p "Project summary" annotation))
-          (should-not (string-match-p "Agent/Chat\\|[\n\r\t]" annotation))
+          (should-not (string-match-p "Agent/Prompt\\|[\n\r\t]" annotation))
           (should (string-suffix-p status annotation))
           (should (equal (get-text-property (string-search status annotation) 'face annotation)
                          '(font-lock-function-name-face bold)))

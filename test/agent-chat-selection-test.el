@@ -177,6 +177,10 @@
                   "A: 原样保留\nB: 改成表格\n你想选哪个？"
                   "Choose an option:\n1) First\n2) Second"))
     (should (agent-chat-selection-from-text text))
+    (let* ((context "  **Details**\r\n\r\n  Some context.")
+           (reply (concat context "\r\n \t\r\n" text "\r\n")))
+      (should (equal context (agent-chat-selection-context
+                              (agent-chat-selection-from-text reply)))))
     (let ((agent-chat-selection-detect-text nil))
       (should-not (agent-chat-selection-from-text text))))
   (dolist (text '("Summary:\n1. First\n2. Second" "Which?\n1.0\n2.0" "Which?\n1. First"
@@ -184,6 +188,60 @@
                   "Which?\n1. First\n2. Second\nDone." "> Which?\n1. First\n2. Second"
                   "```\nWhich?\n1. First\n2. Second"))
     (should-not (agent-chat-selection-from-text text))))
+
+(ert-deftest agent-chat-selection-text-menu-shows-question-only-once ()
+  (agent-chat--with-test-queue
+   (let ((transient-show-menu t)
+         (text "保留 **说明**。\n\n  另一段。\n\n你更喜欢哪种交互？\nA. 直接复制\nB. 先预览\n"))
+     (insert "Start") (agent-chat-submit)
+     (agent-chat--test-update session "agent_message_chunk"
+                              `(content (type . "text") (text . ,text)))
+     (funcall finish '((stopReason . "end_turn")))
+     (let ((original (agent-chat--test-history-string))
+           (entry (car (last (agent-chat--state-history agent-chat--state)))))
+       (should (string-search "你更喜欢哪种交互？" original))
+       (unwind-protect
+           (progn
+             (agent-chat-requests)
+             (transient--show)
+             (with-current-buffer transient--buffer-name
+               (should (string-search "你更喜欢哪种交互？" (buffer-string)))
+               (should (string-search "直接复制" (buffer-string)))
+               (should (string-search "先预览" (buffer-string))))
+             (let ((visible (agent-chat--test-history-string)))
+               (should (string-suffix-p "保留 说明。\n\n  另一段。\n" visible))
+               (should (equal text (plist-get entry :text)))
+               (execute-kbd-macro (kbd "1 q"))
+               (should (equal original (agent-chat--test-history-string)))
+               (execute-kbd-macro (kbd "C-c C-p"))
+               (transient--show)
+               (agent-chat--flush-render)
+               (should (equal visible (agent-chat--test-history-string))))
+             (execute-kbd-macro (kbd "x"))
+             (should (equal original (agent-chat--test-history-string)))
+             (should (equal sent '("Start"))))
+         (when (transient-active-prefix) (transient--emergency-exit :test-cleanup)))))))
+
+(ert-deftest agent-chat-selection-text-visible-until-popup-and-after-window-switch ()
+  (agent-chat--with-test-queue
+   (let ((transient-show-menu nil))
+     (insert "Start") (agent-chat-submit)
+     (agent-chat--test-update session "agent_message_chunk"
+                              '(content (type . "text") (text . "1. PDF\n2. HTML\nWhich?")))
+     (funcall finish '((stopReason . "end_turn")))
+     (let ((original (agent-chat--test-history-string)))
+       (unwind-protect
+           (progn
+             (agent-chat-requests)
+             (should (equal original (agent-chat--test-history-string)))
+             (transient--show)
+             (should-not (string-search "PDF" (agent-chat--test-history-string)))
+             (with-selected-window (get-buffer-window agent-chat--history-buffer)
+               (agent-chat-request--check-window))
+             (should-not (transient-active-prefix))
+             (should (equal original (agent-chat--test-history-string)))
+             (should (assq 'text-choice (agent-chat--session-requests session))))
+         (when (transient-active-prefix) (transient--emergency-exit :test-cleanup)))))))
 
 (ert-deftest agent-chat-selection-text-uses-only-marker-and-preserves-draft ()
   (agent-chat--with-test-queue
@@ -204,11 +262,15 @@
          (agent-chat-requests)
          (execute-kbd-macro (kbd "2"))
          (transient--show)
+         ;; Only the user's prompt remains, with no empty assistant block.
+         (should (string-match-p (rx bos "› Ask me" (* nonl) "\n" eos)
+                                 (agent-chat--test-history-string)))
          (with-current-buffer transient--buffer-name
            (should (string-search "Send “B”" (buffer-string))))
          (execute-kbd-macro [return])
          (should (eq (key-binding [return]) #'agent-chat-submit))
          (should (equal sent '("B" "Ask me")))
+         (should (string-search "怎么做？" (agent-chat--test-history-string)))
          (should (equal "Untouched" (buffer-string)))
          (should-not (agent-chat--session-requests session)))
      (when (transient-active-prefix) (transient--emergency-exit :test-cleanup)))))

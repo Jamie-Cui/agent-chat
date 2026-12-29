@@ -60,7 +60,7 @@
   "Return all live Agent Chat composers in MRU order."
   (cl-remove-if-not
    (lambda (buffer)
-     (with-current-buffer buffer (derived-mode-p 'agent-chat-mode)))
+     (with-current-buffer buffer (derived-mode-p 'agent-chat-prompt-mode)))
    (buffer-list)))
 
 (defun consult-agent-chat-buffer--preview-text (buffer window)

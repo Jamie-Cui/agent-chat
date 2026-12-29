@@ -49,7 +49,7 @@
           (should (equal (agent-chat-prompt-suggestions--current) suggestion))
           (should (string-search "Suggestion:" (agent-chat--prompt-header)))
           (should (equal (buffer-string) ""))
-          (should (eq (lookup-key agent-chat-mode-map (kbd "TAB")) #'completion-at-point))
+          (should (eq (lookup-key agent-chat-prompt-mode-map (kbd "TAB")) #'completion-at-point))
           (select-window history)
           (agent-chat-menu-test-with-menu
             (let ((action (agent-chat-menu-test-suffix "y")))

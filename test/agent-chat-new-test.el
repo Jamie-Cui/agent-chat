@@ -7,7 +7,7 @@
   "Return an inert conversation in DIRECTORY with SCOPE."
   (let ((buffer (generate-new-buffer " *agent-chat-new-test*")))
     (with-current-buffer buffer
-      (setq-local major-mode 'agent-chat-mode
+      (setq-local major-mode 'agent-chat-prompt-mode
                   default-directory directory
                   agent-chat--scope (or scope 'directory)))
     buffer))

@@ -186,7 +186,7 @@
          (unwind-protect
              (progn
                (switch-to-buffer buffer)
-               (agent-chat-mode)
+               (agent-chat-prompt-mode)
                (agent-chat--attach (agent-chat--state-create) nil "Steer test")
                (let ((session (agent-chat--session-create
                                :buffer buffer :agent 'test :cwd default-directory
@@ -210,6 +210,20 @@
              (with-current-buffer buffer
                (agent-chat-steer-test--isolated-client
                  (let ((kill-buffer-query-functions nil)) (kill-buffer buffer))))))))))
+
+(ert-deftest agent-chat-note-steer-sends-diff-keeps-link ()
+  (agent-chat-steer-test--conversation
+    (let ((note (agent-chat-note-create "A\n" "A\nComment\n")))
+      (agent-chat--enqueue (agent-chat-note-token note t))
+      (agent-chat-queue-steer-next)
+      (should (string-search "+Comment"
+                             (map-elt (elt (map-nested-elt (car wire) '(params input)) 0) 'text)))
+      (agent-chat-steer-test--reply backend (car wire))
+      (should-not agent-chat--queue)
+      (should (eq note (get-text-property
+                        0 'agent-chat-note
+                        (plist-get (car (last (agent-chat--state-history agent-chat--state)))
+                                   :text)))))))
 
 (ert-deftest agent-chat-steer-test-accepts-one-item-preserves-images-draft-and-stream ()
   (agent-chat-steer-test--conversation

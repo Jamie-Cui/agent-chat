@@ -47,7 +47,7 @@ EXTENDED selects formulas formerly rejected by Agent Chat's allowlists."
     (unwind-protect
         (progn
           (switch-to-buffer owner)
-          (agent-chat-mode)
+          (agent-chat-prompt-mode)
           (setq default-directory temporary-file-directory)
           (agent-chat--attach (agent-chat--state-create) nil "Resume probe")
           (setq agent-chat--session

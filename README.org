@@ -179,8 +179,9 @@ quota. Press ~g~ to refresh or ~q~ to close the report.
 
 ** Usage
 
-A conversation opens as two native windows: read-only messages above an
-editable draft. They form an atomic window group. Use normal Emacs window
+A conversation opens in two native windows. The upper window shows read-only
+messages in ~agent-chat-view-mode~. The lower window holds the editable draft
+in ~agent-chat-prompt-mode~. They form an atomic window group. Use normal Emacs window
 commands to navigate, hide or maximize the pair; hiding retains the session
 and draft. Emacs can reuse either pane for another buffer. The replacement
 occupies the pair's space. Showing the conversation again restores both panes.
@@ -204,7 +205,8 @@ placement without editing window metadata. Window-exchange integrations should
 use the view API; exchanging individual panes bypasses the display action.
 
 Use Emacs display actions directly to configure window placement for commands
-that call ~pop-to-buffer~. The view module attaches the message and draft pair
+that call ~pop-to-buffer~. Match ~(derived-mode . agent-chat-prompt-mode)~ in
+~display-buffer-alist~. The view module attaches the message and draft pair
 in the window Emacs chooses.
 
 ~M-x consult-agent-chat-buffer~ (also available as ~consult-agent-chat-buffer-all~)
@@ -285,8 +287,9 @@ selected cancellable child and leaves the parent and other children running.
 ~TAB~ on a process, tool or subagent heading expands or collapses it in place.
 Inside expanded tool or reasoning text, ~TAB~ collapses that detail and returns
 to its heading.
-In the message pane, ~C-c '~ opens the message at point in a read-only source
-buffer. Copy from there to preserve Markdown delimiters, spaces, and newlines.
+Use ~M-x agent-chat-history-show-source~ for a read-only copy of a message
+or expanded tool result, including its original spacing and Markdown.
+
 The draft grows with its contents up to the smaller of
 ~agent-chat-prompt-height~ (six text rows by default) and roughly one third of
 the panel; longer drafts scroll normally.  The two windows retain their own
@@ -295,7 +298,7 @@ the reader was already at the bottom.  An active selection defers message
 refresh until selection ends, so copying remains stable.
 
 In Evil, normal-state ~RET~ sends or queues the draft, including when point is
-on an image link.  Insert-state ~RET~ adds a newline.  Use
+on an image or note link.  Insert-state ~RET~ adds a newline.  Use
 ~C-c C-j~ or ~M-x agent-chat-submit~ to submit from any editing setup.  In the message
 pane, ~RET~ activates the link or control at point.  ~?~ opens
 conversation actions, and ~C-c C-c~ interrupts from either pane.  ~C-g~
@@ -305,6 +308,35 @@ permissions, interruption, reconnect, queue controls and ~revert-buffer~ resolve
 the owning conversation without moving the reading cursor.  Inserting a file,
 skill or clipboard image selects the draft at its saved insertion point.
 Menus retain their originating session and reject actions after it reconnects.
+
+To annotate an assistant reply, put point on it and press ~i~ or ~C-c C-e~.
+The upper pane shows that reply's Markdown in ~agent-chat-edit-mode~.
+Surrounding messages and folded Activity remain visible. Evil starts in
+Insert state and ~Esc~ returns to Normal within the editor. If the reply
+is streaming, the comparison uses the version on screen when editing began.
+The original reply stays intact.
+
+| Where       | Key         | Action                                               |
+|-------------+-------------+------------------------------------------------------|
+| Editor      | ~C-c C-v~   | Preview changes in place using native Diff faces      |
+| Diff        | ~q~         | Return to the editor or the pane that opened the Diff |
+| Editor      | ~C-c C-c~   | Attach one note to the draft and return to reading    |
+| Editor      | ~C-c C-k~   | Discard this edit                                    |
+| Draft note  | ~C-c C-e~   | Revise just this attachment                           |
+| Note link   | ~C-c C-v~   | Preview the Diff, also available by clicking the link |
+
+Each annotation from the message pane adds an independent link such as
+~[Note Overview]~. Delete, move or undo it as one character. Confirming a
+note leaves it in the draft even when the agent is idle. Submit the draft
+with ~C-c C-j~ to send or queue the text, notes and images together. The
+usual ~C-c C-s~ action still operates on the first queued prompt.
+
+Notes use the local ~diff~ executable. With ~markdown-mode~ installed,
+the editor inherits its Markdown commands. Otherwise it uses ~text-mode~.
+At delivery, each note becomes a ~User Notes~ text block with unified diff
+hunks. Added lines convey feedback unless you request literal edits.
+Sent links remain previewable in the live conversation. Text-only history
+replay shows the full diff without storing a separate copy of the note.
 
 Approvals and choice questions share one Transient menu below the selected
 conversation. It opens when Emacs is idle. Press ~C-c C-p~ in either pane,
@@ -325,6 +357,8 @@ The existing ~/approvals~ command also opens this menu.
   forms. Reconnect after updating both packages to negotiate form support.
 - For ordinary replies, a completed question such as “Which format?”
   followed by separate lines ~1. PDF~ and ~2. HTML~ offers a quick reply.
+  While the menu is open, the message pane keeps the preceding explanation
+  and hides the question and options. Closing the menu restores the full reply.
   Choosing ~2~ and pressing ~RET~ sends just ~2~ as the next message.
   Lettered lists send the original letter. Your draft stays intact.
   Press ~x~ to dismiss, or type and send your own reply. Queued prompts
@@ -385,7 +419,7 @@ move between messages and the draft; ~agent-chat-browse-history~ and
 ~agent-chat-focus-prompt~ remain available through ~M-x~.
 
 The queue's Edit action (or ~e~ in the queue list) takes a pending message,
-including its image attachments, back into the main prompt and focuses it.
+including its notes and images, back into the main prompt and focuses it.
 The prompt must be empty; send or clear any existing draft first.  Other
 queued messages continue in order, subject to existing interruption or error
 pauses.  Submitting the edited prompt sends it normally or appends it to the

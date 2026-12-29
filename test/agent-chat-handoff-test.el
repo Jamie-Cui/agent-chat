@@ -11,7 +11,7 @@
        (delete-directory workspace t))))
 
 (defun agent-chat-handoff-test--session (workspace agent id)
-  (agent-chat-mode)
+  (agent-chat-prompt-mode)
   (setq default-directory workspace)
   (agent-chat--attach (agent-chat--state-create) nil (symbol-name agent))
   (setq agent-chat--session

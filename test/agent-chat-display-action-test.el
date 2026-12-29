@@ -11,7 +11,7 @@
            (second (generate-new-buffer " *display-action-second*"))
            (source (generate-new-buffer " *display-action-source*"))
            (display-buffer-alist
-            '(((derived-mode . agent-chat-mode) display-buffer-in-direction
+            '(((derived-mode . agent-chat-prompt-mode) display-buffer-in-direction
                (direction . right) (window . root) (window-width . 0.5))))
            (agent-chat-render-math nil)
            (agent-chat-render-mermaid nil)
@@ -23,7 +23,7 @@
              (set-window-configuration (current-window-configuration))
              (dolist (buffer (list first second))
                (with-current-buffer buffer
-                 (agent-chat-mode)
+                 (agent-chat-prompt-mode)
                  (agent-chat--attach (agent-chat--state-create) nil "Display test")
                  (insert (if (eq buffer first) "First draft" "Second draft"))))
              ,@body)
@@ -35,7 +35,7 @@
 (ert-deftest agent-chat-display-action-obeys-left-placement ()
   (agent-chat-display-action-test--with-buffers
     (let* ((display-buffer-alist
-            '(((derived-mode . agent-chat-mode) display-buffer-in-direction
+            '(((derived-mode . agent-chat-prompt-mode) display-buffer-in-direction
                (direction . left) (window . root) (window-width . 0.4))))
            (origin (selected-window))
            (prompt (display-buffer first))

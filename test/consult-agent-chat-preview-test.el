@@ -25,7 +25,7 @@
              (set-window-configuration (current-window-configuration))
              (dolist (buffer (list first second))
                (with-current-buffer buffer
-                 (agent-chat-mode)
+                 (agent-chat-prompt-mode)
                  (agent-chat--attach (agent-chat--state-create) nil "Preview test")
                  (insert (if (eq buffer first) "First draft" "Second draft"))
                  (agent-chat--append agent-chat--state 'assistant

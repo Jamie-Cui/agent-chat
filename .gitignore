@@ -3,3 +3,7 @@
 *-pkg.el
 .build/
 org-tex-*
+/.agents/
+/AGENTS.md
+/DONE.md
+/PROGRESS.md

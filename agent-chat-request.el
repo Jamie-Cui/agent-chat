@@ -202,6 +202,8 @@ Also discard stale requests and release the idle timer when nothing remains."
       (display-buffer-record-window 'window panel buffer)
       (set-window-buffer panel buffer)
       (set-window-dedicated-p panel t)
+      (when-let* ((on-display (plist-get scope :on-display)))
+        (funcall on-display))
       panel)))
 
 (defun agent-chat-request-inspect (session request name text)

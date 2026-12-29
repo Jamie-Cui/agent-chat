@@ -34,7 +34,8 @@
 ;; Native window navigation, movement, scrolling, selection and undo apply.
 ;; In messages, C-n/C-p move between message and process-group block starts.
 ;; TAB toggles headings and collapses the innermost detail from its body.
-;; C-c ' opens the source of the message at point in a read-only buffer.
+;; i or C-c C-e edits a reply.  C-c C-v reviews the Diff, C-c C-k cancels.
+;; C-c C-c attaches a note to the draft for the next explicit submission.
 ;; Messages follow output only at the bottom; active selections defer refresh.
 ;; Normal RET sends; insert RET adds a newline.
 ;; C-c C-c interrupts, and ? (normal) / C-c ? opens the native transient.
@@ -127,6 +128,7 @@
 (require 'agent-chat-request)
 (require 'agent-chat-selection)
 (require 'agent-chat-view)
+(require 'agent-chat-note)
 (require 'project)
 (require 'dired)
 (require 'editor-context)
@@ -502,7 +504,7 @@ against copied data because ACP updates mutate entry plists in place.")
 
 (defun agent-chat--prompt-entry (prompt)
   "Make a history entry when PROMPT leaves the draft or queue."
-  (list :role 'user :text (agent-chat--image-copy prompt) :sent-at (current-time)))
+  (list :role 'user :text (agent-chat--prompt-copy prompt) :sent-at (current-time)))
 
 (defun agent-chat--submit (state adapter prompt directory)
   "Submit PROMPT in DIRECTORY through ADAPTER, updating STATE."
@@ -869,8 +871,12 @@ Native Emacs and Evil copying share this filter.  Other text is unchanged."
   (when (buffer-live-p owner)
     (with-current-buffer owner
       (setq agent-chat--png-refresh-timer nil)
-      (when-let* ((cache (cdr agent-chat--render-block-cache)))
-        (dolist (index agent-chat--png-changed-blocks) (remhash index cache)))
+      ;; The reading pane can still reference this cache while a selection
+      ;; defers rendering.  Invalidate only the next layout's copy.
+      (when-let* ((previous (cdr agent-chat--render-block-cache))
+                  (cache (copy-hash-table previous)))
+        (dolist (index agent-chat--png-changed-blocks) (remhash index cache))
+        (setq agent-chat--render-block-cache (cons (car agent-chat--render-block-cache) cache)))
       (setq agent-chat--png-changed-blocks nil agent-chat--render-cache nil)
       (agent-chat--redraw))))
 
@@ -1431,7 +1437,7 @@ This only parses text; it never visits files or fetches URLs while rendering."
   "Find the rendered link at point, letting active regions take precedence.
 URL targets use Embark's standard actions.  File targets contain the resolved
 path, without a line suffix that file actions could mistake for a filename."
-  (when (and (derived-mode-p 'agent-chat-history-mode) (not (use-region-p)))
+  (when (and (derived-mode-p 'agent-chat-view-mode) (not (use-region-p)))
     (when-let* ((link (get-text-property (point) 'agent-chat-link))
                 (destination (condition-case nil (agent-chat--link-target link)
                                (user-error nil))))
@@ -1445,7 +1451,7 @@ path, without a line suffix that file actions could mistake for a filename."
 
 (defun agent-chat--embark-target-image ()
   "Find a displayed image at point, letting active regions take precedence."
-  (when (and (derived-mode-p 'agent-chat-mode 'agent-chat-history-mode)
+  (when (and (derived-mode-p 'agent-chat-prompt-mode 'agent-chat-view-mode)
              (not (use-region-p)))
     (when-let* ((property (cond ((get-text-property (point) 'agent-chat-preview-data)
                                 'agent-chat-preview-data)
@@ -1500,7 +1506,7 @@ Outside the source link, such as in an Embark collection, visit FILE normally."
   ;; Also support loading Embark for the first time from an existing session.
   (dolist (buffer (buffer-list))
     (with-current-buffer buffer
-      (when (derived-mode-p 'agent-chat-mode 'agent-chat-history-mode)
+      (when (derived-mode-p 'agent-chat-prompt-mode 'agent-chat-view-mode)
         (agent-chat--enable-embark)))))
 
 (defvar agent-chat--markdown-width nil
@@ -1705,13 +1711,15 @@ Return the collected lines followed by the remaining input as a cons."
             (when closed
               (propertize "└\n" 'face 'shadow 'agent-chat-copy-decoration t)))))
 
-(defun agent-chat--markdown-blocks (input width depth)
+(defun agent-chat--markdown-blocks (input width depth &optional source-offset)
   "Render logical lines in INPUT at WIDTH columns and nesting DEPTH.
 Return text with its final line ending, so containers can style empty
-lines and compose their display prefixes without changing the text."
+lines and compose their display prefixes without changing the text.
+When SOURCE-OFFSET is supplied, record the original Markdown range of
+each outer block for in-place editing."
   (let (lines paragraph)
     (while input
-      (let ((line (pop input)) alignments)
+      (let* ((before input) (line (pop input)) alignments)
         (cond
          ((string-match agent-chat--markdown-fence-regexp line)
           (let ((fence (match-string 1 line))
@@ -1775,13 +1783,13 @@ lines and compose their display prefixes without changing the text."
             (if (not formula)
                 (progn (push (concat remaining "\n") lines) (setq input nil))
               (let* ((end (car formula))
-                     (tail-lines (split-string (substring remaining end) "\n" nil)))
+                     (suffix (substring remaining end (string-search "\n" remaining end))))
                 (push (concat (substring line 0 at)
                               (agent-chat--math-render
                                (substring remaining at end) (cadr formula) t)
-                              (agent-chat--inline-markdown (car tail-lines)) "\n")
+                              (agent-chat--inline-markdown suffix) "\n")
                       lines)
-                (setq input (cdr tail-lines)))))
+                (setq input (nthcdr (cl-count ?\n remaining :end end) input)))))
           (setq paragraph nil))
          ((setq alignments (agent-chat--table-alignments line (car input)))
           (pop input)
@@ -1801,18 +1809,25 @@ lines and compose their display prefixes without changing the text."
           (push (concat (or (agent-chat--markdown-image-line line)
                             (agent-chat--inline-markdown line)) "\n")
                 lines)
-          (setq paragraph (not (string-blank-p line)))))))
+          (setq paragraph (not (string-blank-p line)))))
+        (when source-offset
+          ;; Each branch consumes a prefix of INPUT and emits one block.
+          (let ((start source-offset))
+            (while (not (eq before input))
+              (cl-incf source-offset (1+ (length (pop before)))))
+            (put-text-property 0 (length (car lines)) 'agent-chat-markdown-range
+                               (cons start (1- source-offset)) (car lines))))))
     (apply #'concat (nreverse lines))))
 
-(defun agent-chat--markdown (text &optional width)
+(defun agent-chat--markdown (text &optional width source-offset)
   "Render TEXT as logical lines with native faces and display prefixes.
 WIDTH controls layout of tables and nested blocks.  Incomplete streaming
-fences retain literal contents.  The history model keeps unchanged source."
+fences retain literal contents.  SOURCE-OFFSET locates TEXT in the reply."
   (let ((rendered (agent-chat--markdown-blocks
                    (split-string text "\n" nil)
                    (or width agent-chat--markdown-width
                        (max 2 (- (agent-chat--window-columns (selected-window)) 2)))
-                   0)))
+                   0 source-offset)))
     (substring rendered 0 -1)))
 
 (defun agent-chat--markdown-image-line (line)
@@ -1851,8 +1866,9 @@ fences retain literal contents.  The history model keeps unchanged source."
                      (agent-chat--markdown-image-settled
                       (agent-chat--entry-image-settled-p entry)))
                  (pcase role
-                   ('assistant (agent-chat--markdown
-                                (string-trim-left source "\\(?:[ \t\r]*\n\\)+")))
+                   ('assistant
+                    (let ((body (string-trim-left source "\\(?:[ \t\r]*\n\\)+")))
+                      (agent-chat--markdown body nil (- (length source) (length body)))))
                    ('reasoning (agent-chat--markdown source))
                    (_ source))))
          ;; The native display prefix is styled independently of the text.
@@ -3579,7 +3595,7 @@ With BACKEND-ONLY, show the agent's mode independently of frontend bypass."
 
 (defun agent-chat--spinner-running-p ()
   "Whether this conversation should animate its running indicator."
-  (and (derived-mode-p 'agent-chat-mode)
+  (and (derived-mode-p 'agent-chat-prompt-mode)
        agent-chat--state
        (eq (agent-chat--state-status agent-chat--state) 'running)
        (or (null agent-chat--session)
@@ -3741,13 +3757,15 @@ execution; the draft header displays the pending queue."
 (defvar-local agent-chat--history-start 1)
 (defvar-local agent-chat--history-follow t)
 (defvar-local agent-chat--history-render-key nil)
+(defvar-local agent-chat--displayed-blocks nil
+  "Source snapshots for the layout last applied to this reading buffer.")
 (defvar-local agent-chat--history-face-remapping nil)
 (defvar agent-chat--source-buffer nil
   "Read-only source snapshot opened from the history pane.")
 (defvar-local agent-chat--queue-preview nil
   "Display-only queue preview before the native draft.")
 
-;;;; Native image attachments
+;;;; Native prompt attachments
 
 (defvar agent-chat--draft-image-link-map
   (let ((map (make-sparse-keymap)))
@@ -3810,40 +3828,52 @@ share the ordinary draft lifecycle without a separate attachment registry."
             (put-text-property i (1+ i) 'display (if image (list image label) label) text))))
       (cl-incf i))))
 
-(defun agent-chat--prompt-content (prompt)
-  "Split native PROMPT into ordered ACP text and image content blocks."
-  (let ((position 0) content)
-    (while (< position (length prompt))
-      (if-let* ((image (get-text-property position 'agent-chat-image prompt)))
-          (progn
-            (unless (= (aref prompt position) #xfffc)
-              (user-error "Invalid image attachment; remove it and paste again"))
-            (acp-image-data image)
-            (push (copy-tree image) content)
-            (cl-incf position))
-        (let* ((end (next-single-property-change
-                     position 'agent-chat-image prompt (length prompt)))
-               (text (substring-no-properties prompt position end)))
-          (when (string-search "\ufffc" text)
-            (user-error "Image attachment lost its data; remove it and paste again"))
-          (push `((type . "text") (text . ,text)) content)
-          (setq position end))))
-    (nreverse content)))
+(defun agent-chat--prompt-parts (prompt)
+  "Return ordered plain strings, notes and validated images in PROMPT."
+  (let ((pos 0) (limit (length prompt)) parts)
+    (while (< pos limit)
+      (let ((image (get-text-property pos 'agent-chat-image prompt))
+            (note (get-text-property pos 'agent-chat-note prompt)))
+        (cond
+         ((or image note)
+          (unless (and (= (aref prompt pos) #xfffc)
+                       (if note (and (not image) (agent-chat-note-p note))
+                         (acp-image-data image)))
+            (user-error "Invalid prompt attachment"))
+          (push (or note image) parts)
+          (cl-incf pos))
+         (t
+          (let* ((end (min (next-single-property-change pos 'agent-chat-image prompt limit)
+                           (next-single-property-change pos 'agent-chat-note prompt limit)))
+                 (text (substring-no-properties prompt pos end)))
+            (when (string-search "\ufffc" text)
+              (user-error "Attachment lost its data, remove it and attach again"))
+            (push text parts)
+            (setq pos end))))))
+    (nreverse parts)))
 
-(defun agent-chat--image-copy (prompt &optional draft)
-  "Copy PROMPT, retaining only owned image properties and plain text.
-With DRAFT, display attachments as links."
-  (mapconcat (lambda (content)
-               (if (equal (map-elt content 'type) "image")
-                   (agent-chat--image-token content draft)
-                 (map-elt content 'text)))
-             (agent-chat--prompt-content prompt) ""))
+(defun agent-chat--prompt-content (prompt)
+  "Expand PROMPT into ACP text and image blocks at delivery time."
+  (mapcar (lambda (part)
+            (cond ((stringp part) (list '(type . "text") (cons 'text part)))
+                  ((agent-chat-note-p part)
+                   (list '(type . "text") (cons 'text (agent-chat-note-text part))))
+                  (t (copy-tree part))))
+          (agent-chat--prompt-parts prompt)))
+
+(defun agent-chat--prompt-copy (prompt &optional draft)
+  "Copy PROMPT with only its text and owned attachments.
+With DRAFT, render editable attachment links."
+  (mapconcat (lambda (part)
+               (cond ((stringp part) part)
+                     ((agent-chat-note-p part) (agent-chat-note-token part draft))
+                     (t (agent-chat--image-token part draft))))
+             (agent-chat--prompt-parts prompt) ""))
 
 (defun agent-chat--check-images (prompt session)
   "Validate PROMPT and require SESSION to support any image attachments."
-  (let ((content (agent-chat--prompt-content prompt)))
-    (when (and session
-               (seq-some (lambda (item) (equal (map-elt item 'type) "image")) content)
+  (let ((parts (agent-chat--prompt-parts prompt)))
+    (when (and session (seq-some #'consp parts)
                (not (agent-chat--capability session 'image)))
       (user-error "This agent has not advertised image input support"))))
 
@@ -3852,7 +3882,7 @@ With DRAFT, display attachments as links."
 
 (defun agent-chat--insert-image (type data)
   "Handle native `yank-media' image TYPE and binary DATA in this draft."
-  (unless (derived-mode-p 'agent-chat-mode)
+  (unless (derived-mode-p 'agent-chat-prompt-mode)
     (user-error "Not in an Agent Chat draft"))
   (let* ((token (agent-chat--image-token
                  (acp-image-from-data (symbol-name type) data) t))
@@ -3885,7 +3915,7 @@ With DRAFT, display attachments as links."
   "Register native clipboard image support in a composer."
   ;; Refresh already-created keymaps on source reload as well.
   (local-set-key (kbd "C-c C-y") #'agent-chat-paste-image)
-  (local-set-key (kbd "C-c C-v") #'agent-chat-preview-image)
+  (local-set-key (kbd "C-c C-v") #'agent-chat-preview-attachment)
   (yank-media-handler (mapcar (lambda (item) (intern (car item))) acp-image-mime-types)
                       #'agent-chat--insert-image)
   (setq-local yank-media-preferred-types
@@ -3931,11 +3961,11 @@ ALLOW-OUTSIDE also accepts ordinary buffers for global startup commands."
                        (transient-scope 'agent-chat-help)))
          (owner (if context (car context) (agent-chat--conversation-buffer))))
     (when (and allow-outside (not context) (not owner)
-               (not (derived-mode-p 'agent-chat-mode 'agent-chat-history-mode
+               (not (derived-mode-p 'agent-chat-prompt-mode 'agent-chat-view-mode
                                     'agent-chat-queue-mode)))
       (setq owner (current-buffer)))
     (unless (and (buffer-live-p owner)
-                 (or allow-outside (with-current-buffer owner (derived-mode-p 'agent-chat-mode))))
+                 (or allow-outside (with-current-buffer owner (derived-mode-p 'agent-chat-prompt-mode))))
       (user-error "Not in a live Agent Chat conversation"))
     (when (and context
                (not (eq (cdr context) (buffer-local-value 'agent-chat--session owner))))
@@ -3953,7 +3983,7 @@ ALLOW-OUTSIDE also accepts ordinary buffers for global startup commands."
 
 (defun agent-chat--draft-image-targets ()
   "Return clipboard targets if the writable draft can paste an image."
-  (when (and (derived-mode-p 'agent-chat-mode) (not buffer-read-only) (display-graphic-p))
+  (when (and (derived-mode-p 'agent-chat-prompt-mode) (not buffer-read-only) (display-graphic-p))
     (let ((types (gui-get-selection 'CLIPBOARD 'TARGETS)))
       (when (or (agent-chat--native-image-target-p types) (agent-chat--tiff-target-p types))
         types))))
@@ -4015,16 +4045,27 @@ Neither path creates a temporary file."
   (advice-add 'evil-paste-after :around #'agent-chat--evil-paste-after-a)
   (advice-add 'evil-paste-before :around #'agent-chat--evil-paste-before-a))
 
+(defun agent-chat--attachment-position ()
+  "Prefer an attachment under point over one just before point."
+  (if (or (bobp) (cl-some (lambda (key) (get-text-property (point) key))
+                          '(agent-chat-note agent-chat-image
+                            agent-chat-preview-data agent-chat-file-image)))
+      (point)
+    (1- (point))))
+
+(defun agent-chat-preview-attachment ()
+  "Preview the note, image or diagram at or just before point."
+  (interactive)
+  (let ((position (agent-chat--attachment-position)))
+    (if (get-text-property position 'agent-chat-note)
+        (agent-chat-preview-note position)
+      (agent-chat-preview-image))))
+
 (defun agent-chat-preview-image ()
   "Open the attachment, diagram or referenced image at point.
 Use C-+ or C-= to enlarge and C-- to shrink."
   (interactive)
-  (let* ((position (if (or (get-text-property (point) 'agent-chat-preview-data)
-                          (get-text-property (point) 'agent-chat-image)
-                          (get-text-property (point) 'agent-chat-file-image)
-                          (= (point) (point-min)))
-                      (point)
-                    (1- (point))))
+  (let* ((position (agent-chat--attachment-position))
          (diagram (get-text-property position 'agent-chat-preview-data))
          (image (get-text-property position 'agent-chat-image))
          (reference (get-text-property position 'agent-chat-file-image)))
@@ -4067,17 +4108,17 @@ Use C-+ or C-= to enlarge and C-- to shrink."
           (pop-to-buffer buffer))
       (unless ready (kill-buffer buffer)))))
 
-(defvar agent-chat-mode-map (make-sparse-keymap)
+(defvar agent-chat-prompt-mode-map (make-sparse-keymap)
   "Conversation actions; native editing and movement remain inherited.")
 
-(defvar agent-chat-history-mode-map
+(defvar agent-chat-view-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'agent-chat--history-activate)
     (define-key map (kbd "?") #'agent-chat-help)
     (define-key map (kbd "C-c ?") #'agent-chat-help)
     (define-key map (kbd "C-c C-c") #'agent-chat-interrupt)
     (define-key map (kbd "C-c C-p") #'agent-chat-requests)
-    (define-key map (kbd "C-c C-v") #'agent-chat-preview-image)
+    (define-key map (kbd "C-c C-v") #'agent-chat-preview-attachment)
     map))
 
 (defvar agent-chat--reading-control-map
@@ -4088,17 +4129,20 @@ Use C-+ or C-= to enlarge and C-- to shrink."
 
 (defun agent-chat--install-history-bindings ()
   "Bind block navigation and folding in the reading pane, including Evil."
-  (agent-chat--install-conversation-bindings agent-chat-history-mode-map)
-  (define-key agent-chat-history-mode-map (kbd "?") #'agent-chat-help)
-  (define-key agent-chat-history-mode-map (kbd "C-n") #'agent-chat-history-next-block)
-  (define-key agent-chat-history-mode-map (kbd "C-p") #'agent-chat-history-previous-block)
-  (define-key agent-chat-history-mode-map (kbd "C-c '") #'agent-chat-history-show-source)
-  (define-key agent-chat-history-mode-map (kbd "TAB") #'agent-chat-history-toggle-fold)
-  (define-key agent-chat-history-mode-map (kbd "<tab>") #'agent-chat-history-toggle-fold)
+  (agent-chat--install-conversation-bindings agent-chat-view-mode-map)
+  (define-key agent-chat-view-mode-map (kbd "?") #'agent-chat-help)
+  (define-key agent-chat-view-mode-map (kbd "C-n") #'agent-chat-history-next-block)
+  (define-key agent-chat-view-mode-map (kbd "C-p") #'agent-chat-history-previous-block)
+  (define-key agent-chat-view-mode-map "i" #'agent-chat-edit-note)
+  (define-key agent-chat-view-mode-map (kbd "C-c C-e") #'agent-chat-edit-note)
+  (define-key agent-chat-view-mode-map (kbd "TAB") #'agent-chat-history-toggle-fold)
+  (define-key agent-chat-view-mode-map (kbd "<tab>") #'agent-chat-history-toggle-fold)
   (when (bound-and-true-p evil-local-mode)
-    (evil-define-key* '(normal motion visual emacs) agent-chat-history-mode-map
+    (evil-define-key* '(normal motion) agent-chat-view-mode-map
+      "i" #'agent-chat-edit-note)
+    (evil-define-key* '(normal motion visual emacs) agent-chat-view-mode-map
       (kbd "?") #'agent-chat-help
-      (kbd "C-c '") #'agent-chat-history-show-source
+      (kbd "C-c C-e") #'agent-chat-edit-note
       (kbd "C-n") #'agent-chat-history-next-block
       (kbd "C-p") #'agent-chat-history-previous-block
       (kbd "TAB") #'agent-chat-history-toggle-fold
@@ -4110,7 +4154,7 @@ Use C-+ or C-= to enlarge and C-- to shrink."
   (dolist (binding '(("C-c C-c" . agent-chat-interrupt)
                      ("C-c C-k" . agent-chat-stop-task)
                      ("C-c C-y" . agent-chat-paste-image)
-                     ("C-c C-v" . agent-chat-preview-image)
+                     ("C-c C-v" . agent-chat-preview-attachment)
                      ("C-c ?" . agent-chat-help)
                      ("C-c RET" . agent-chat-set-option)
                      ("C-c <return>" . agent-chat-set-option)
@@ -4126,17 +4170,25 @@ Use C-+ or C-= to enlarge and C-- to shrink."
 
 (defun agent-chat--install-editing-bindings ()
   "Install application actions without replacing native movement commands."
-  (agent-chat--install-conversation-bindings agent-chat-mode-map)
-  (define-key agent-chat-mode-map (kbd "TAB") #'completion-at-point)
+  (agent-chat--install-conversation-bindings agent-chat-prompt-mode-map)
+  (define-key agent-chat-prompt-mode-map (kbd "TAB") #'completion-at-point)
   (when (bound-and-true-p evil-local-mode)
-    (evil-define-key* '(insert replace visual emacs) agent-chat-mode-map
+    (evil-define-key* '(insert replace visual emacs) agent-chat-prompt-mode-map
       (kbd "C-g") #'evil-force-normal-state)
-    (evil-define-key* 'normal agent-chat-mode-map
+    (evil-define-key* 'normal agent-chat-prompt-mode-map
       (kbd "?") #'agent-chat-help
       (kbd "RET") #'agent-chat-submit
       (kbd "<return>") #'agent-chat-submit)))
 
-(define-derived-mode agent-chat-mode text-mode "Agent/Chat"
+(defun agent-chat--install-prompt-completion ()
+  "Give recognized prompt commands priority over general completions."
+  ;; A snippet provider enabled later can match even a bare dollar sign.
+  ;; Re-register to update the depth in prompts open during a reload.
+  (remove-hook 'completion-at-point-functions #'agent-chat--complete-command t)
+  (add-hook 'completion-at-point-functions #'agent-chat--complete-command -50 t)
+  (add-hook 'post-self-insert-hook #'agent-chat--trigger-completion nil t))
+
+(define-derived-mode agent-chat-prompt-mode text-mode "Agent/Prompt"
   "Edit this conversation's draft in its native lower window."
   (buffer-enable-undo)
   (agent-chat--enable-images)
@@ -4152,8 +4204,7 @@ Use C-+ or C-= to enlarge and C-- to shrink."
   (agent-chat--install-editing-bindings)
   (add-hook 'after-change-functions #'agent-chat-prompt-suggestions--draft-changed nil t)
   (add-hook 'post-command-hook #'agent-chat--redraw nil t)
-  (add-hook 'completion-at-point-functions #'agent-chat--complete-command nil t)
-  (add-hook 'post-self-insert-hook #'agent-chat--trigger-completion nil t)
+  (agent-chat--install-prompt-completion)
   (add-hook 'window-size-change-functions #'agent-chat--window-change nil t)
   ;; After a draft is replaced, its buffer-local hooks cannot release the pair.
   (add-hook 'window-buffer-change-functions #'agent-chat-view-maintain-frame)
@@ -4162,7 +4213,7 @@ Use C-+ or C-= to enlarge and C-- to shrink."
   (add-hook 'change-major-mode-hook #'agent-chat--stop-spinner nil t)
   (add-hook 'kill-buffer-hook #'agent-chat--cleanup nil t))
 
-(define-derived-mode agent-chat-history-mode special-mode "Agent/Messages"
+(define-derived-mode agent-chat-view-mode special-mode "Agent/View"
   "Read live messages with native movement, selection and scrolling."
   (setq-local truncate-lines nil
               truncate-partial-width-windows nil
@@ -4188,9 +4239,9 @@ Use C-+ or C-= to enlarge and C-- to shrink."
   (add-hook 'evil-local-mode-hook #'agent-chat--install-history-bindings nil t)
   (when (bound-and-true-p evil-mode)
     (evil-local-mode 1)
-    (evil-define-key* '(visual emacs) agent-chat-history-mode-map
+    (evil-define-key* '(visual emacs) agent-chat-view-mode-map
       (kbd "C-g") #'evil-force-normal-state)
-    (evil-define-key* '(normal motion) agent-chat-history-mode-map
+    (evil-define-key* '(normal motion) agent-chat-view-mode-map
       (kbd "RET") #'agent-chat--history-activate
       (kbd "<return>") #'agent-chat--history-activate
       (kbd "?") #'agent-chat-help)
@@ -4213,12 +4264,12 @@ buffer or a view whose owner has been killed has no owner."
   (let ((buffer (if buffer (get-buffer buffer) (current-buffer))))
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
-        (let ((owner (cond ((derived-mode-p 'agent-chat-mode) (current-buffer))
-                           ((derived-mode-p 'agent-chat-history-mode) agent-chat--owner)
+        (let ((owner (cond ((derived-mode-p 'agent-chat-prompt-mode) (current-buffer))
+                           ((derived-mode-p 'agent-chat-view-mode) agent-chat--owner)
                            ((derived-mode-p 'agent-chat-queue-mode)
                             agent-chat--queue-owner))))
           (and (buffer-live-p owner)
-               (with-current-buffer owner (derived-mode-p 'agent-chat-mode)) owner))))))
+               (with-current-buffer owner (derived-mode-p 'agent-chat-prompt-mode)) owner))))))
 
 (defalias 'agent-chat--conversation-buffer #'agent-chat-owner)
 
@@ -4230,7 +4281,7 @@ buffer or a view whose owner has been killed has no owner."
       (setq agent-chat--history-buffer
             (generate-new-buffer (format " *Agent Chat messages: %s*" (buffer-name))))
       (with-current-buffer agent-chat--history-buffer
-        (agent-chat-history-mode)
+        (agent-chat-view-mode)
         (setq agent-chat--owner owner default-directory directory
               face-remapping-alist faces))))
   agent-chat--history-buffer)
@@ -4524,6 +4575,20 @@ Only inserted line breaks and the time column are copy decorations."
         (append (cdr agent-chat--handoff-view)
                 (and agent-chat--state (agent-chat--state-history agent-chat--state)))))))
 
+(defvar-local agent-chat--visible-text-choice nil
+  "Text question currently displayed in this conversation's reply menu.")
+
+(defun agent-chat--history-for-display ()
+  "Omit a visible reply menu's choices without changing the source history."
+  (let* ((entries (agent-chat--visible-history))
+         (choice agent-chat--visible-text-choice)
+         (reply (and choice (car (last entries)))))
+    (if (and reply (eq (plist-get reply :text) (agent-chat-selection-source choice)))
+        (let ((copy (copy-sequence reply)))
+          (setf (plist-get copy :text) (agent-chat-selection-context choice))
+          (nconc (butlast entries) (list copy)))
+      entries)))
+
 (defun agent-chat--history-layout (window)
   "Return WINDOW's layout key and vector of blocks, reusing unchanged blocks.
 An ACP delta changes only its message or process group.  Completed messages
@@ -4539,7 +4604,7 @@ retain their parsed markup, native code faces and table layout."
              (previous (and (equal key (car agent-chat--render-block-cache))
                             (cdr agent-chat--render-block-cache)))
              (cache (make-hash-table :test #'eql))
-             (entries (agent-chat--visible-history))
+             (entries (agent-chat--history-for-display))
              (has-history entries)
              (index 0) parts)
         (while entries
@@ -4715,7 +4780,7 @@ handling.  Check text properties too, since controls can change in place."
       (setq next (next-property-change pos text (length text)))
       (when (cl-some (lambda (property) (get-text-property pos property text))
                     '(agent-chat-group agent-chat-entry agent-chat-link
-                      agent-chat-image agent-chat-preview-data agent-chat-file-image))
+                      agent-chat-note agent-chat-image agent-chat-preview-data agent-chat-file-image))
         (put-text-property pos next 'keymap agent-chat--reading-control-map text))
       (when (get-text-property pos 'agent-chat-image text)
         (add-text-properties pos next
@@ -4866,7 +4931,8 @@ handling.  Check text properties too, since controls can change in place."
   "Update real message text for WINDOW without moving the draft or focus."
   (let* ((buffer (window-buffer window))
          (face-remapping-alist (buffer-local-value 'face-remapping-alist buffer))
-         (key (agent-chat--history-layout window)))
+         (key (agent-chat--history-layout window))
+         (blocks (cdr agent-chat--render-block-cache)))
     (with-current-buffer buffer
       (unless (or (eq key agent-chat--history-render-key) (use-region-p))
         (when-let* ((change (agent-chat--history-change key)))
@@ -4874,11 +4940,12 @@ handling.  Check text properties too, since controls can change in place."
           (setq agent-chat--history-start (window-start window)))
         ;; A fresh publish can produce the same view.  Acknowledge it so
         ;; the post-command hook can compare by identity.
-        (setq agent-chat--history-render-key key)))))
+        (setq agent-chat--history-render-key key
+              agent-chat--displayed-blocks blocks)))))
 
 (defun agent-chat--redraw ()
   "Maintain the native view and render the latest conversation."
-  (when (and (derived-mode-p 'agent-chat-mode)
+  (when (and (derived-mode-p 'agent-chat-prompt-mode)
              agent-chat--state (not agent-chat--drawing))
     (let ((agent-chat--drawing t))
       (agent-chat-view-refresh (current-buffer)))))
@@ -4894,7 +4961,7 @@ handling.  Check text properties too, since controls can change in place."
 (defun agent-chat--math-refresh ()
   "Refresh completed previews, deferring reading reflow during selection."
   (cl-incf agent-chat--math-generation)
-  (when (derived-mode-p 'agent-chat-mode)
+  (when (derived-mode-p 'agent-chat-prompt-mode)
     (setq agent-chat--render-cache nil)
     (agent-chat--redraw)))
 
@@ -4905,7 +4972,7 @@ undo history.  Reload file thumbnails and retry failed formula and diagram
 previews.  Successful compilations and active jobs stay cached.
 An active selection defers message refresh until the next ordinary command."
   (agent-chat--with-conversation
-    (unless (derived-mode-p 'agent-chat-mode)
+    (unless (derived-mode-p 'agent-chat-prompt-mode)
       (user-error "Not an Agent Chat buffer"))
     ;; Also recover from metrics populated before this frontend tracked fonts.
     (ebox-clear-cache)
@@ -4977,7 +5044,7 @@ An active selection defers message refresh until the next ordinary command."
   (mouse-set-point event)
   (when (cl-some (lambda (property) (get-text-property (point) property))
                 '(agent-chat-group agent-chat-entry agent-chat-link
-                  agent-chat-image agent-chat-preview-data agent-chat-file-image))
+                  agent-chat-note agent-chat-image agent-chat-preview-data agent-chat-file-image))
     (agent-chat--history-activate)))
 
 (defun agent-chat--history-activate ()
@@ -4986,7 +5053,8 @@ An active selection defers message refresh until the next ordinary command."
   (let ((group (get-text-property (point) 'agent-chat-group))
         (index (get-text-property (point) 'agent-chat-entry))
         (link (get-text-property (point) 'agent-chat-link)))
-    (cond ((or (get-text-property (point) 'agent-chat-image)
+    (cond ((get-text-property (point) 'agent-chat-note) (agent-chat-preview-note))
+          ((or (get-text-property (point) 'agent-chat-image)
                (get-text-property (point) 'agent-chat-preview-data)
                (get-text-property (point) 'agent-chat-file-image))
            (agent-chat-preview-image))
@@ -5002,7 +5070,7 @@ An active selection defers message refresh until the next ordinary command."
 Negative COUNT moves backward, first to the current block's start when
 inside it.  Folded and expanded process groups each form one block."
   (interactive "p")
-  (unless (derived-mode-p 'agent-chat-history-mode)
+  (unless (derived-mode-p 'agent-chat-view-mode)
     (user-error "Not in an Agent Chat message buffer"))
   (let ((count (or count 1)))
     (dotimes (_ (abs count))
@@ -5026,11 +5094,118 @@ inside it.  Folded and expanded process groups each form one block."
   (interactive "p")
   (agent-chat-history-next-block (- (or count 1))))
 
+(defun agent-chat--note-window ()
+  "Find the current conversation's upper pane, rejecting an active preview."
+  (let* ((window (selected-window))
+         (history (cadr (agent-chat-view--panes window)))
+         (owner (agent-chat-owner)))
+    (unless (and owner (eq (current-buffer) (window-buffer window))
+                 (window-live-p history)
+                 (eq (window-buffer history)
+                     (buffer-local-value 'agent-chat--history-buffer owner)))
+      (user-error "Return to the conversation view first"))
+    history))
+
+(defun agent-chat--note-restore (window)
+  "Return a callback to catch up deferred renders after restoring WINDOW."
+  (let ((origin (selected-window))
+        (buffer (current-buffer))
+        (messages (window-buffer window))
+        (owner (agent-chat-owner)))
+    (lambda ()
+      (when (and (window-live-p window) (eq messages (window-buffer window))
+                 (eq owner (agent-chat-owner messages)))
+        (when (and (window-live-p origin) (eq buffer (window-buffer origin)))
+          (select-window origin))
+        ;; Reading a reply should not jump to a newly streamed tail.
+        (with-current-buffer messages
+          (let ((agent-chat--history-follow nil))
+            (with-current-buffer owner (agent-chat--redraw))))))))
+
+(defun agent-chat--note-save (window old)
+  "Capture the destination for a new note or a replacement for OLD in WINDOW."
+  (let* ((owner (agent-chat-owner))
+         (prompt (agent-chat-view-window window))
+         (state (buffer-local-value 'agent-chat--state owner))
+         (session (buffer-local-value 'agent-chat--session owner))
+         (id (and session (agent-chat--session-id session)))
+         ;; Opposite insertion types exclude adjacent edits.  Deleting the
+         ;; original collapses the range even if its neighbor is a copy.
+         (target (and old (copy-marker (point) t)))
+         (limit (and old (copy-marker (1+ (point))))))
+    (lambda (note)
+      (unless (and (window-live-p window) (eq (window-buffer window) (current-buffer))
+                   (window-live-p prompt) (eq (window-buffer prompt) owner)
+                   (eq (agent-chat-view-window window) prompt)
+                   (eq owner (agent-chat-owner owner))
+                   (eq state (buffer-local-value 'agent-chat--state owner))
+                   (eq session (buffer-local-value 'agent-chat--session owner))
+                   (or (not session) (equal id (agent-chat--session-id session))))
+        (user-error "Conversation changed, keeping the edit open"))
+      (with-current-buffer owner
+        (save-restriction
+          (widen)
+          (save-excursion
+            (goto-char (or target (point-max)))
+            (when (and target
+                       (not (and (= limit (1+ (point)))
+                                 (eq old (get-text-property (point) 'agent-chat-note)))))
+              (user-error "Draft note changed, keeping the edit open"))
+            (undo-boundary)
+            (atomic-change-group
+              (when target (delete-char 1))
+              (insert (agent-chat-note-token note t)))
+            (undo-boundary)))))))
+
+(defun agent-chat--note-context (window begin end)
+  "Copy visible neighbors of the reply between BEGIN and END in WINDOW."
+  (let ((start (min begin (window-start window)))
+        (finish (max end (window-end window t))))
+    (cons (buffer-substring start begin) (buffer-substring end finish))))
+
+(defun agent-chat-edit-note ()
+  "Annotate the displayed assistant reply or revise the draft note at point."
+  (interactive)
+  (let* ((window (agent-chat--note-window))
+         (restore (agent-chat--note-restore window)))
+    (if (derived-mode-p 'agent-chat-prompt-mode)
+        (let ((old (get-text-property (point) 'agent-chat-note)))
+          (unless old (user-error "No draft note at point"))
+          (agent-chat-note-open window (agent-chat-note-revision old) nil restore
+                                (agent-chat-note-source old)
+                                (agent-chat--note-save window old)))
+      (let* ((pos (min (point) (max (point-min) (1- (point-max)))))
+             (index (get-text-property pos 'agent-chat-source-entry))
+             ;; The latest layout may be ahead of the screen during selection.
+             (block (and index agent-chat--displayed-blocks
+                         (gethash index agent-chat--displayed-blocks)))
+             (entry (caaar block))
+             (source (plist-get entry :text)))
+        (unless (and (eq (plist-get entry :role) 'assistant) (stringp source))
+          (user-error "Place point on an assistant reply"))
+        (let* ((begin (previous-single-property-change
+                       (1+ pos) 'agent-chat-source-entry nil (point-min)))
+               (end (next-single-property-change pos 'agent-chat-source-entry nil (point-max)))
+               (anchor (cons (cdr block) (- (point) begin)))
+               (context (agent-chat--note-context window begin end)))
+          (deactivate-mark)
+          (agent-chat-note-open window source context restore source
+                                (agent-chat--note-save window nil) anchor))))))
+
+(defun agent-chat-preview-note (&optional position)
+  "Preview a draft or sent note at POSITION, defaulting to point."
+  (interactive)
+  (let ((note (get-text-property (or position (point)) 'agent-chat-note))
+        (window (agent-chat--note-window)))
+    (unless note (user-error "No note at point"))
+    (agent-chat-note-open window (agent-chat-note-diff note) nil
+                          (agent-chat--note-restore window))))
+
 (defun agent-chat-history-show-source ()
   "Open the message at point as a read-only snapshot of its original text.
 Expand a process group to choose the thought or tool entry within it."
   (interactive)
-  (unless (and (derived-mode-p 'agent-chat-history-mode)
+  (unless (and (derived-mode-p 'agent-chat-view-mode)
                (buffer-live-p agent-chat--owner))
     (user-error "Not in an Agent Chat message buffer"))
   (when (get-text-property (point) 'agent-chat-group)
@@ -5065,7 +5240,7 @@ Expand a process group to choose the thought or tool entry within it."
          (owner (agent-chat--conversation-buffer))
          (property (if (integerp group) 'agent-chat-group 'agent-chat-entry))
          (index (if (integerp group) group entry)))
-    (unless (and (derived-mode-p 'agent-chat-history-mode) owner
+    (unless (and (derived-mode-p 'agent-chat-view-mode) owner
                  (or (integerp group) (integerp entry)))
       (user-error "No process or detail at point"))
     (let* ((heading (text-property-any (point-min) (point-max) property index))
@@ -5403,9 +5578,14 @@ This changes only presentation; native prompt editing keys remain inherited."
 
 (defun agent-chat--queue-summary (entry)
   "Return a single-line preview of pending ENTRY."
-  (string-trim (replace-regexp-in-string
-                "[\n\r\t]+" " "
-                (string-replace "\ufffc" "[Image]" (substring-no-properties (plist-get entry :draft))))))
+  ;; Redrawing a queue should not decode the images in it.
+  (let ((text (replace-regexp-in-string
+               "\ufffc" (lambda (token)
+                          (if-let* ((note (get-text-property 0 'agent-chat-note token)))
+                              (agent-chat-note-label note)
+                            "[Image]"))
+               (plist-get entry :draft) t t)))
+    (string-trim (replace-regexp-in-string "[\n\r\t]+" " " (substring-no-properties text)))))
 
 (defun agent-chat--queue-refresh ()
   "Refresh this queue list from its owning conversation."
@@ -5468,7 +5648,7 @@ Resubmission uses ordinary send/queue behavior and does not retain its slot."
   (when (plist-get entry :steering) (user-error "Wait for the Steer acknowledgement"))
   (unless (zerop (buffer-size))
     (user-error "Prompt already has content; send or clear it before editing a queued message"))
-  (let ((draft (agent-chat--image-copy (plist-get entry :draft) t)))
+  (let ((draft (agent-chat--prompt-copy (plist-get entry :draft) t)))
     (agent-chat-focus-prompt)
     ;; Remove the queued copy only after insertion succeeds.
     (atomic-change-group (insert draft))
@@ -5491,14 +5671,14 @@ Resubmission uses ordinary send/queue behavior and does not retain its slot."
     ;; queues after leaving the dialog; a confirmed close cancels its timer.
     (dolist (buffer (buffer-list))
       (with-current-buffer buffer
-        (when (derived-mode-p 'agent-chat-mode) (agent-chat--queue-schedule))))))
+        (when (derived-mode-p 'agent-chat-prompt-mode) (agent-chat--queue-schedule))))))
 
 (defun agent-chat--queue-confirm-exit ()
   "Ask before exiting Emacs with pending in-memory prompts."
   (let ((count 0))
     (dolist (buffer (buffer-list))
       (with-current-buffer buffer
-        (when (derived-mode-p 'agent-chat-mode)
+        (when (derived-mode-p 'agent-chat-prompt-mode)
           (cl-incf count (length agent-chat--queue)))))
     (or (= count 0)
         (agent-chat--queue-confirm-discard
@@ -5519,7 +5699,7 @@ Resubmission uses ordinary send/queue behavior and does not retain its slot."
   (interactive)
   (agent-chat--require-conversation)
   (agent-chat-focus-prompt)
-  (let ((draft (agent-chat--image-copy (buffer-substring (point-min) (point-max)) t)))
+  (let ((draft (agent-chat--prompt-copy (buffer-substring (point-min) (point-max)) t)))
     (agent-chat--check-images draft agent-chat--session)
     (unless (agent-chat--dispatch-command draft)
       (when agent-chat--session
@@ -5594,7 +5774,7 @@ A child can be interrupted even while its parent is waiting for it."
 In the draft, elsewhere in history or with prefix CHOOSE, select one
 task from this conversation.  Leave the parent turn and queue alone."
   (interactive "P")
-  (let ((index (and (not choose) (derived-mode-p 'agent-chat-history-mode)
+  (let ((index (and (not choose) (derived-mode-p 'agent-chat-view-mode)
                     (get-text-property (point) 'agent-chat-source-entry))))
     (agent-chat--with-conversation
       (let ((session agent-chat--session))
@@ -5803,7 +5983,7 @@ When BACKEND is supplied, match only conversations using that backend."
     (seq-find
      (lambda (buffer)
        (with-current-buffer buffer
-         (when-let* (((derived-mode-p 'agent-chat-mode))
+         (when-let* (((derived-mode-p 'agent-chat-prompt-mode))
                      (session agent-chat--session)
                      (cwd (agent-chat--session-cwd session)))
            (and (eq scope agent-chat--scope)
@@ -5849,7 +6029,7 @@ Share exact selection, rectangle, line and copy-filter semantics with
 `editor-context-capture'.  SCOPE `host' uses host-absolute references.
 Never save a file or submit a prompt; neither conversation pane attaches
 itself automatically."
-  (unless (derived-mode-p 'agent-chat-mode 'agent-chat-history-mode)
+  (unless (derived-mode-p 'agent-chat-prompt-mode 'agent-chat-view-mode)
     (let ((contexts (editor-context-capture)))
       (dolist (context contexts)
         (when-let* ((source (or (plist-get context :directory)
@@ -5895,7 +6075,7 @@ Display with `pop-to-buffer', respecting `display-buffer-alist'."
   (interactive (list nil (when current-prefix-arg (read-directory-name "Directory: "))
                      current-prefix-arg))
   (agent-chat--with-command-buffer (agent-chat--require-conversation t)
-    (let* ((current (and (derived-mode-p 'agent-chat-mode) agent-chat--session))
+    (let* ((current (and (derived-mode-p 'agent-chat-prompt-mode) agent-chat--session))
            (project (unless (and current (not directory))
                       (project-current nil (or directory default-directory))))
            (scope (if (and current (not directory)) agent-chat--scope
@@ -5955,7 +6135,7 @@ prompt for an agent instead.
 See `agent-chat-new-same-window' for window placement."
   (interactive "P")
   (agent-chat--with-command-buffer (agent-chat--require-conversation t)
-    (let* ((current (and (derived-mode-p 'agent-chat-mode) agent-chat--session))
+    (let* ((current (and (derived-mode-p 'agent-chat-prompt-mode) agent-chat--session))
            (agent (if (and current (not choose-agent))
                       (agent-chat--session-agent current)
                     (agent-chat--read-agent)))
@@ -5981,7 +6161,7 @@ See `agent-chat-new-same-window' for window placement."
 Load SESSION-ID directly when supplied, otherwise open the history picker."
   (interactive)
   (agent-chat--with-command-buffer (agent-chat--require-conversation t)
-    (let* ((current (and (derived-mode-p 'agent-chat-mode) agent-chat--session))
+    (let* ((current (and (derived-mode-p 'agent-chat-prompt-mode) agent-chat--session))
            (project (unless current (project-current nil default-directory)))
            (directory (or (and current (agent-chat--session-cwd current))
                           (and project (project-root project)) default-directory))
@@ -6269,7 +6449,7 @@ STARTUP is an action plist.  Pickers and forks display after completion."
            (buffer (generate-new-buffer (agent-chat--workspace-buffer-name label directory scope))))
       ;; Set the mode before display so mode-based display rules can match.
       (with-current-buffer buffer
-        (agent-chat-mode)
+        (agent-chat-prompt-mode)
         (setq-local default-directory directory
                     agent-chat--scope (or scope 'directory)
                     agent-chat--client-maker-override (plist-get startup :backend)
@@ -6791,6 +6971,20 @@ Shortcut keys follow option kinds; responses always carry the exact option ID."
                                (lambda () (interactive)
                                  (agent-chat--approval-inspect session request tool)))))))
 
+(defun agent-chat--display-text-choice (owner question)
+  "Hide QUESTION in OWNER's transcript while its reply menu is visible."
+  (with-current-buffer owner
+    (unless (eq agent-chat--visible-text-choice question)
+      (setq agent-chat--visible-text-choice question)
+      (cl-labels ((restore ()
+                    (remove-hook 'transient-exit-hook #'restore)
+                    (when (buffer-live-p owner)
+                      (with-current-buffer owner
+                        (setq agent-chat--visible-text-choice nil)
+                        (agent-chat--flush-render)))))
+        (add-hook 'transient-exit-hook #'restore))
+      (agent-chat--flush-render))))
+
 (defun agent-chat--selection-menu-content (session question)
   "Build the choice and reply actions for QUESTION in SESSION."
   (let* ((pending (agent-chat--session-requests session))
@@ -6819,6 +7013,7 @@ Shortcut keys follow option kinds; responses always carry the exact option ID."
       (list :heading (concat (propertize heading 'face 'transient-heading) "\n"
                              (truncate-string-to-width (agent-chat-selection-message question)
                                                        (window-body-width) nil nil "…"))
+            :on-display (when local (lambda () (agent-chat--display-text-choice owner question)))
             :choices (agent-chat-selection-choices session question)
             :respond (append
                       (list (list "RET" (lambda () (interactive) (answer 'accept))
@@ -6926,7 +7121,7 @@ same token indicates a path or URL."
 (defun agent-chat--completion-bounds ()
   "Return (START END KIND) for a slash command or skill at point.
 Dollar skill mentions start after whitespace or an opening delimiter."
-  (when (derived-mode-p 'agent-chat-mode)
+  (when (derived-mode-p 'agent-chat-prompt-mode)
     (or (agent-chat--slash-completion-bounds)
         (save-excursion
           (skip-chars-backward "[:alnum:]_:.+-")
@@ -7441,6 +7636,8 @@ Return (LABEL STATUS DETAIL) rows.  Never start a request to test a feature."
     ("$" "Insert skill" agent-chat-insert-skill
      :inapt-if-not (lambda () (agent-chat--with-conversation
                                (agent-chat--action-available-p 'agent-chat-insert-skill))))
+    ("e" "Annotate reply" agent-chat-edit-note
+     :if (lambda () (derived-mode-p 'agent-chat-view-mode)))
     ("i" "Paste image" agent-chat-paste-image :inapt-if-not display-graphic-p)
     ("z" "Process details" agent-chat-toggle-details
      :inapt-if-not (lambda () (agent-chat--with-conversation
@@ -7547,7 +7744,7 @@ Return (LABEL STATUS DETAIL) rows.  Never start a request to test a feature."
   (define-key agent-chat-queue-mode-map (kbd "C-c C-s") #'agent-chat-queue-steer-next)
   (dolist (buffer (buffer-list))
     (with-current-buffer buffer
-      (when (derived-mode-p 'agent-chat-history-mode)
+      (when (derived-mode-p 'agent-chat-view-mode)
         (setq-local mode-line-format nil
                     truncate-partial-width-windows nil
                     word-wrap t
@@ -7561,7 +7758,7 @@ Return (LABEL STATUS DETAIL) rows.  Never start a request to test a feature."
             (kbd "r") nil)
           (evil-normalize-keymaps))
         (agent-chat--queue-refresh))
-      (when (derived-mode-p 'agent-chat-mode)
+      (when (derived-mode-p 'agent-chat-prompt-mode)
         (when-let* ((session agent-chat--session)
                     ((fboundp 'codex-acp-agent-capabilities))
                     (capabilities (codex-acp-agent-capabilities
@@ -7573,8 +7770,7 @@ Return (LABEL STATUS DETAIL) rows.  Never start a request to test a feature."
         (agent-chat--install-editing-bindings)
         (setq-local revert-buffer-function #'agent-chat-revert-buffer)
         (add-hook 'after-change-functions #'agent-chat-prompt-suggestions--draft-changed nil t)
-        (add-hook 'completion-at-point-functions #'agent-chat--complete-command nil t)
-        (add-hook 'post-self-insert-hook #'agent-chat--trigger-completion nil t)
+        (agent-chat--install-prompt-completion)
         (add-hook 'kill-buffer-query-functions #'agent-chat--queue-confirm-close nil t)
         (add-hook 'change-major-mode-hook #'agent-chat--stop-spinner nil t)
         (setq agent-chat--render-cache nil agent-chat--code-cache nil

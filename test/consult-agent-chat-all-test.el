@@ -16,10 +16,10 @@
          (progn
            (dolist (buffer (list first second))
              (with-current-buffer buffer
-               (setq major-mode 'agent-chat-mode
+               (setq major-mode 'agent-chat-prompt-mode
                      agent-chat--state (agent-chat--state-create))))
            (with-current-buffer history
-             (setq major-mode 'agent-chat-history-mode agent-chat--owner first))
+             (setq major-mode 'agent-chat-view-mode agent-chat--owner first))
            (with-current-buffer queue
              (setq major-mode 'agent-chat-queue-mode agent-chat--queue-owner first))
            ,@body)
@@ -118,7 +118,7 @@
                          (should chosen)
                          (kill-buffer second)
                          (setq replacement (generate-new-buffer name))
-                         (with-current-buffer replacement (setq major-mode 'agent-chat-mode))
+                         (with-current-buffer replacement (setq major-mode 'agent-chat-prompt-mode))
                          (funcall (plist-get options :state) 'return selected)
                          nil))))
             (consult-agent-chat-buffer-all)

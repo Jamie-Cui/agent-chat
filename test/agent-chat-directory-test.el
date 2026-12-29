@@ -77,7 +77,7 @@
           (original-publish (symbol-function 'agent-chat--publish)))
       (save-window-excursion
         (with-temp-buffer
-          (agent-chat-mode)
+          (agent-chat-prompt-mode)
           (insert "Draft remains") (goto-char 4)
           (let* ((owner (current-buffer))
                  (session (agent-chat--session-create :buffer owner :client client :phase 'ready

@@ -45,7 +45,7 @@ This does not affect structured ACP questions."
   :group 'agent-chat)
 
 (cl-defstruct (agent-chat-selection (:constructor agent-chat-selection--create))
-  message fields)
+  message fields source context)
 
 (cl-defstruct (agent-chat-selection--field (:constructor agent-chat-selection--make-field))
   name title options multiple optional min max selected)
@@ -145,6 +145,15 @@ Never send a partial answer for a schema containing an unknown field."
                                            (number-to-string (1+ n))
                                          (char-to-string (+ (aref first 0) n))))))))
 
+(defun agent-chat-selection--text-lines (text)
+  "Return nonblank lines of TEXT in reverse order, paired with their ends.
+Keep source offsets so the text above a menu retains its original Markdown."
+  (let ((start 0) lines)
+    (while (string-match "[^ \t\r\n][^\r\n]*" text start)
+      (setq start (match-end 0))
+      (push (cons (string-trim-right (match-string 0 text) "[ \t]+") start) lines))
+    lines))
+
 (defun agent-chat-selection-from-text (text)
   "Recognize a final explicit choice list in assistant TEXT.
 Only offer the markers themselves as replies.  Discard ambiguous examples,
@@ -152,22 +161,24 @@ including fenced code, quoted questions and nonconsecutive lists."
   (save-match-data
     (when (and agent-chat-selection-detect-text (stringp text)
                (not (string-match-p (rx bol (* blank) (or "```" "~~~")) text)))
-      (let* ((lines (nreverse (split-string text "[\n\r]+" t "[ \t]+")))
+      (let* ((lines (agent-chat-selection--text-lines text))
              (case-fold-search nil)
              (marker (rx bos (group (or (+ digit) (in "A-Za-z")))
                          (or (seq "." (+ blank)) (seq (in ")、）：:") (* blank)))
                          (group (+ nonl)) eos))
-             (after (and lines (not (string-match-p marker (car lines)))
-                         (agent-chat-selection--question-p (car lines))
-                         (pop lines)))
+             (after (and lines (not (string-match-p marker (caar lines)))
+                         (agent-chat-selection--question-p (caar lines))
+                         (car (pop lines))))
              options)
-        (while (and lines (string-match marker (car lines)))
-          (push (cons (match-string 1 (car lines)) (match-string 2 (car lines))) options)
+        (while (and lines (string-match marker (caar lines)))
+          (push (cons (match-string 1 (caar lines)) (match-string 2 (caar lines))) options)
           (pop lines))
-        (when (and (agent-chat-selection--consecutive-p options)
-                   (or after (agent-chat-selection--question-p (car lines))))
+        (when-let* (((agent-chat-selection--consecutive-p options))
+                    (question (or after (and (agent-chat-selection--question-p (caar lines))
+                                             (car (pop lines))))))
           (agent-chat-selection--create
-           :message (or after (car lines))
+           :message question
+           :source text :context (substring text 0 (or (cdar lines) 0))
            :fields (list (agent-chat-selection--make-field
                           :name 'reply :title "Reply" :options options :min 1 :max 1))))))))
 

@@ -9,7 +9,7 @@
   "Make a synthetic conversation NAME in DIRECTORY with STATUS, PHASE and SCOPE."
   (let ((buffer (generate-new-buffer name)))
     (with-current-buffer buffer
-      (setq major-mode 'agent-chat-mode
+      (setq major-mode 'agent-chat-prompt-mode
             default-directory directory
             agent-chat--scope (or scope 'directory)
             agent-chat--state (agent-chat--state-create :status status)
@@ -59,7 +59,7 @@
            (b (make-persp-internal :name "B" :buffers (list first second))))
       (unwind-protect
           (progn
-            (with-current-buffer history (setq major-mode 'agent-chat-history-mode))
+            (with-current-buffer history (setq major-mode 'agent-chat-view-mode))
             (set-frame-parameter nil 'persp--curr a)
             (cl-letf (((symbol-function 'project-current) (lambda (&rest _) (ert-fail "Project lookup")))
                       ((symbol-function 'file-truename) (lambda (&rest _) (ert-fail "Filesystem lookup"))))
@@ -145,8 +145,8 @@
             (should (equal (agent-chat-mode-line--render) " (A0) "))
             (should-not (get-text-property 0 'help-echo (agent-chat-mode-line--render)))
             (with-current-buffer buffer
-              (setq major-mode 'agent-chat-mode)
-              (run-hooks 'agent-chat-mode-hook))
+              (setq major-mode 'agent-chat-prompt-mode)
+              (run-hooks 'agent-chat-prompt-mode-hook))
             (should (equal (agent-chat-mode-line--render) " (A1) "))
             (kill-buffer buffer)
             (should (equal (agent-chat-mode-line--render) " (A0) "))
@@ -155,7 +155,7 @@
             (should-not agent-chat-mode-line--entry)
             (dolist (function agent-chat-mode-line--update-functions)
               (should-not (advice-member-p #'agent-chat-mode-line--refresh-h function)))
-            (should-not (memq #'agent-chat-mode-line--refresh-h agent-chat-mode-hook))
+            (should-not (memq #'agent-chat-mode-line--refresh-h agent-chat-prompt-mode-hook))
             (dolist (hook '(kill-buffer-hook change-major-mode-hook))
               (should-not (memq #'agent-chat-mode-line--leave-buffer-h (symbol-value hook)))))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))

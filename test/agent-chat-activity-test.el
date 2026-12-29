@@ -18,7 +18,7 @@
                       (lambda (&rest args) (setq finish (plist-get args :on-success))))
                      ((symbol-function 'acp-send-notification) #'ignore))
              (switch-to-buffer owner)
-             (agent-chat-mode)
+             (agent-chat-prompt-mode)
              (setq session (agent-chat--session-create
                             :buffer owner :agent 'codex :cwd default-directory
                             :client (acp-make-client :command "cat") :id "root" :phase 'ready)

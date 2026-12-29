@@ -4,6 +4,7 @@
 ;; Offline regressions discovered by the repository test runner.
 ;;; Code:
 (require 'ert)
+(require 'ert-x)
 (require 'cl-lib)
 (require 'agent-chat)
 
@@ -17,7 +18,7 @@
        (unwind-protect
            (progn
              (switch-to-buffer buffer)
-             (agent-chat-mode)
+             (agent-chat-prompt-mode)
              (agent-chat--attach (agent-chat--state-create) nil "Test")
              (when (bound-and-true-p evil-local-mode) (evil-normal-state))
              (agent-chat--redraw)
@@ -952,54 +953,82 @@
 (ert-deftest agent-chat-math-real-local-compilation ()
   (skip-unless (fboundp 'org-latex-preview-place))
   (skip-unless (and (executable-find "latex") (executable-find "dvisvgm")))
-  (let ((agent-chat--math-cache (make-hash-table :test #'equal))
-        (agent-chat--math-queue nil)
-        (agent-chat--math-running nil)
-        (org-latex-preview-process-precompile nil)
-        (org-latex-preview-process-default 'dvisvgm)
-        entries timers)
-    (cl-letf* ((schedule (symbol-function 'run-at-time))
-               ((symbol-function 'run-at-time)
-                (lambda (&rest arguments)
-                  (let ((timer (apply schedule arguments)))
-                    (push timer timers) timer))))
-      (unwind-protect
-          (progn
-            (setq entries
-                  (append
-                   (mapcar (lambda (body) (agent-chat--math-request body nil))
-                           '("M" "C" "K" "H"))
-                   (mapcar (lambda (body) (agent-chat--math-request body t))
-                           '("q=(\\mathsf{session},\\mathsf{prompt},\\mathsf{model},\\mathsf{options})"
-                             "(\\sigma_R,\\sigma_U)\\leftarrow\\langle R,U\\rangle.\\mathsf{MpcTLS}(S)"
-                             "\\frac{a}{b}+\\sum_{i=1}^{n}i^2"
-                             "\\begin{aligned}a&=b\\\\c&=\\frac{1}{2}\\end{aligned}"
-                             "\\frac{a}{"))))
-            (agent-chat--math-next)
-            (let ((deadline (+ (float-time) 20)))
-              (while (and (< (float-time) deadline)
-                          (cl-some (lambda (entry)
-                                     (memq (plist-get entry :status) '(queued running))) entries))
-                (accept-process-output nil 0.05)))
-            ;; A catastrophic TeX error can also mark a neighbouring preview
-            ;; failed.  A redraw retries each failure on its own.
-            (setq entries
-                  (mapcar (lambda (entry)
-                            (agent-chat--math-request
-                             (plist-get entry :body) (plist-get entry :block))) entries))
-            (agent-chat--math-next)
-            (let ((deadline (+ (float-time) 20)))
-              (while (and (< (float-time) deadline)
-                          (cl-some (lambda (entry)
-                                     (memq (plist-get entry :status) '(queued running))) entries))
-                (accept-process-output nil 0.05)))
-            (dolist (entry (butlast entries))
-              (ert-info ((format "Formula %S: %S" (plist-get entry :body) (plist-get entry :error)))
-                (should (eq 'ready (plist-get entry :status))))
-              (should (file-exists-p (image-property (plist-get entry :image) :file))))
-            (should (eq 'failed (plist-get (car (last entries)) :status))))
-        (dolist (entry entries) (agent-chat--math-finish entry nil))
-        (mapc #'cancel-timer timers)))))
+  ;; Org can retry a malformed fragment from the caller's working directory
+  ;; after leaving the preview buffer.  Keep both paths and the cache private.
+  (ert-with-temp-directory directory
+    (let ((default-directory directory)
+          (temporary-file-directory directory)
+          (org-latex-preview-cache directory)
+          (org-latex-preview--table nil)
+          (agent-chat--math-cache (make-hash-table :test #'equal))
+          (agent-chat--math-queue nil)
+          (agent-chat--math-running nil)
+          (org-latex-preview-process-precompile nil)
+          (org-latex-preview-process-default 'dvisvgm)
+          entries timers processes)
+      (cl-letf* ((launch (symbol-function 'org-async-call))
+                 ((symbol-function 'org-async-call)
+                  (lambda (&rest arguments)
+                    (let ((task (apply launch arguments)))
+                      (when (and (equal default-directory directory)
+                                 (processp (car task)))
+                        (cl-pushnew (car task) processes))
+                      task)))
+                 (schedule (symbol-function 'run-at-time))
+                 ((symbol-function 'run-at-time)
+                  (lambda (&rest arguments)
+                    (let ((timer (apply schedule arguments)))
+                      (when (and (equal default-directory directory)
+                                 (memq (nth 2 arguments)
+                                       '(agent-chat--math-next agent-chat--math-complete)))
+                        (push timer timers))
+                      timer))))
+        (unwind-protect
+            (progn
+              (setq entries
+                    (append
+                     (mapcar (lambda (body) (agent-chat--math-request body nil))
+                             '("M" "C" "K" "H"))
+                     (mapcar (lambda (body) (agent-chat--math-request body t))
+                             '("q=(\\mathsf{session},\\mathsf{prompt},\\mathsf{model},\\mathsf{options})"
+                               "(\\sigma_R,\\sigma_U)\\leftarrow\\langle R,U\\rangle.\\mathsf{MpcTLS}(S)"
+                               "\\frac{a}{b}+\\sum_{i=1}^{n}i^2"
+                               "\\begin{aligned}a&=b\\\\c&=\\frac{1}{2}\\end{aligned}"
+                               "\\frac{a}{"))))
+              (agent-chat--math-next)
+              (let ((deadline (+ (float-time) 20)))
+                (while (and (< (float-time) deadline)
+                            (cl-some (lambda (entry)
+                                       (memq (plist-get entry :status) '(queued running))) entries))
+                  (accept-process-output nil 0.05)))
+              ;; A catastrophic TeX error can also mark a neighbouring preview
+              ;; failed.  A redraw retries each failure on its own.
+              (setq entries
+                    (mapcar (lambda (entry)
+                              (agent-chat--math-request
+                               (plist-get entry :body) (plist-get entry :block))) entries))
+              (agent-chat--math-next)
+              (let ((deadline (+ (float-time) 20)))
+                (while (and (< (float-time) deadline)
+                            (cl-some (lambda (entry)
+                                       (memq (plist-get entry :status) '(queued running))) entries))
+                  (accept-process-output nil 0.05)))
+              (dolist (entry (butlast entries))
+                (ert-info ((format "Formula %S: %S" (plist-get entry :body) (plist-get entry :error)))
+                  (should (eq 'ready (plist-get entry :status))))
+                (let ((image (image-property (plist-get entry :image) :file)))
+                  (should (file-exists-p image))
+                  (should (file-in-directory-p image directory))))
+              (should (eq 'failed (plist-get (car (last entries)) :status))))
+          ;; A retry may still be writing files when an assertion fails.
+          (setq agent-chat--math-queue nil)
+          (while processes
+            (let ((process (pop processes)))
+              (when (process-live-p process) (delete-process process))))
+          (dolist (entry entries) (agent-chat--math-finish entry nil))
+          (mapc #'cancel-timer timers)
+          (when (buffer-live-p agent-chat--math-running)
+            (kill-buffer agent-chat--math-running)))))))
 
 (ert-deftest agent-chat-message-spacing-preserves-paragraphs ()
   (let ((state (agent-chat--state-create)))
@@ -1176,7 +1205,7 @@
      (unwind-protect
          (progn
            (with-current-buffer second
-             (agent-chat-mode)
+             (agent-chat-prompt-mode)
              (setq agent-chat--session
                    (agent-chat--session-create :buffer second :cwd root :agent 'magent)))
            (cl-letf (((symbol-function 'buffer-list) (lambda (&rest _) (list second first))))
@@ -2074,7 +2103,7 @@ before the client was ever created."
   (skip-unless (bound-and-true-p evil-mode))
   (save-window-excursion
     (let (results)
-      (dolist (mode '(text-mode agent-chat-mode))
+      (dolist (mode '(text-mode agent-chat-prompt-mode))
         (let ((buffer (generate-new-buffer " *agent-chat-equivalence*")))
           (unwind-protect
               (progn
@@ -2082,7 +2111,7 @@ before the client was ever created."
                 (funcall mode)
                 (buffer-enable-undo)
                 (evil-local-mode 1) (evil-normal-state)
-                (when (eq mode 'agent-chat-mode)
+                (when (eq mode 'agent-chat-prompt-mode)
                   (agent-chat--attach (agent-chat--state-create) nil "Test")
                   (agent-chat--redraw))
                 (execute-kbd-macro
@@ -2101,7 +2130,7 @@ before the client was ever created."
     (let ((buffer (generate-new-buffer " *agent-chat-cleanup*")))
       (unwind-protect
           (with-current-buffer buffer
-            (agent-chat-mode)
+            (agent-chat-prompt-mode)
             (agent-chat--attach state nil "Test")
             (agent-chat--sync-spinner)
             (setq timer agent-chat--spinner-timer)
@@ -2778,7 +2807,7 @@ before the client was ever created."
      (should-not agent-chat--queue-paused)
      (agent-chat--test-wait (lambda () (= 2 (length sent))))
      (should (equal (reverse sent) '("first" "second")))
-     (should (derived-mode-p 'agent-chat-mode))
+     (should (derived-mode-p 'agent-chat-prompt-mode))
      (should (equal (buffer-string) "Keep draft"))
      (should (= 4 (point))) (should (= 2 (mark)))
      (should (eq undo buffer-undo-list)))))
@@ -4100,6 +4129,50 @@ before the client was ever created."
    (with-current-buffer agent-chat--history-buffer
      (should-not (agent-chat--complete-command)))))
 
+(ert-deftest agent-chat-completion-prefers-skills-over-late-snippet-provider ()
+  (agent-chat--with-test-session
+   (setf (agent-chat--session-commands session)
+         [((name . "$elisp")) ((name . "$elixir"))])
+   ;; A minor mode enabled after the prompt can offer templates even for
+   ;; an empty prefix. Exercise actual CAPF dispatch, not just the catalog.
+   (let* ((snippets (lambda () (list (point) (point) '("dd" "dt") :exclusive 'no)))
+          (agent-chat-completion-auto t)
+          (completion-styles '(basic))
+          (offered nil)
+          (completion-in-region-function
+           (lambda (_start _end table &optional _predicate) (setq offered table))))
+     (add-hook 'completion-at-point-functions snippets nil t)
+     (insert "@notes.org:23-23\n\n$")
+     (agent-chat--trigger-completion)
+     (should (equal offered '("$elisp" "$elixir")))
+     (setq offered nil)
+     (completion-at-point)
+     (should (equal offered '("$elisp" "$elixir")))
+     ;; An open prompt initially registered the command at default depth.
+     (remove-hook 'completion-at-point-functions #'agent-chat--complete-command t)
+     (add-hook 'completion-at-point-functions #'agent-chat--complete-command 0 t)
+     (remove-hook 'completion-at-point-functions snippets t)
+     (add-hook 'completion-at-point-functions snippets nil t)
+     (dotimes (_ 2) (agent-chat--install-prompt-completion))
+     (should (= (cl-count #'agent-chat--complete-command completion-at-point-functions) 1))
+     (setq offered nil)
+     (completion-at-point)
+     (should (equal offered '("$elisp" "$elixir")))
+     (erase-buffer)
+     (insert "/")
+     (agent-chat--trigger-completion)
+     (should (member "/help" offered))
+     (erase-buffer)
+     (insert "ordinary text ")
+     (completion-at-point)
+     (should (equal offered '("dd" "dt")))
+     (erase-buffer)
+     (insert "$")
+     (setf (agent-chat--session-commands session) [])
+     (setq offered nil)
+     (completion-at-point)
+     (should (equal offered '("dd" "dt"))))))
+
 (ert-deftest agent-chat-completion-trigger-and-space ()
   (agent-chat--with-test-session
    (let ((calls 0) (agent-chat-completion-auto t))
@@ -4120,7 +4193,7 @@ before the client was ever created."
        (funcall exit "/help" 'finished)
        (should (equal (buffer-string) "/ "))))
    (should (memq #'agent-chat--trigger-completion post-self-insert-hook))
-   (should (eq (lookup-key agent-chat-mode-map (kbd "TAB")) #'completion-at-point))))
+   (should (eq (lookup-key agent-chat-prompt-mode-map (kbd "TAB")) #'completion-at-point))))
 
 (ert-deftest agent-chat-completion-return-inserts-selected-skill ()
   (skip-unless (and (require 'evil nil t) (require 'corfu nil t)))

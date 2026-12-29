@@ -62,7 +62,7 @@ replacement that still needs to be released."
                             (or (eq next (window-parameter window 'agent-chat-prompt-window))
                                 (and owner (eq (window-buffer next) owner)
                                      (with-current-buffer (window-buffer window)
-                                       (derived-mode-p 'agent-chat-history-mode)))))
+                                       (derived-mode-p 'agent-chat-view-mode)))))
                        next window))
            (history (window-prev-sibling prompt)))
       (when (and (window-live-p history)
@@ -74,7 +74,7 @@ replacement that still needs to be released."
                      (and owner (eq (window-buffer prompt) owner)
                           (eq (agent-chat-owner (window-buffer history)) owner)
                           (with-current-buffer (window-buffer history)
-                            (derived-mode-p 'agent-chat-history-mode)))))
+                            (derived-mode-p 'agent-chat-view-mode)))))
         (list prompt history)))))
 
 (defun agent-chat-view-previous-buffer (&optional window)
@@ -103,7 +103,7 @@ Return nil if there is no other live buffer; do not change window history."
       (with-current-buffer (window-buffer window)
         (when (agent-chat-owner)
           (goto-char (window-point window))
-          (when (derived-mode-p 'agent-chat-history-mode)
+          (when (derived-mode-p 'agent-chat-view-mode)
             (setq agent-chat--history-start (window-start window))))))))
 
 (defun agent-chat-view--transaction (window function)
@@ -213,7 +213,7 @@ The original window remains the prompt, retaining its buffer history."
     (set-window-parameter history 'delete-window #'agent-chat-view-hide)
     (unless (eq (window-buffer history) buffer)
       (with-current-buffer (window-buffer history)
-        (when (derived-mode-p 'agent-chat-history-mode)
+        (when (derived-mode-p 'agent-chat-view-mode)
           (goto-char (window-point history))
           (setq agent-chat--history-start (window-start history))))
       (set-window-dedicated-p history nil)
@@ -381,8 +381,8 @@ its frame layout on failure and re-signals the error."
                    (and (buffer-live-p (car entry))
                         (not (eq owner (car entry)))
                         (with-current-buffer (car entry)
-                          (not (derived-mode-p 'agent-chat-mode
-                                               'agent-chat-history-mode
+                          (not (derived-mode-p 'agent-chat-prompt-mode
+                                               'agent-chat-view-mode
                                                'agent-chat-queue-mode)))))
                  (window-prev-buffers prompt))))
           (agent-chat-view-replace keep (or (car previous) (get-buffer-create "*scratch*")))
@@ -417,6 +417,14 @@ one ordinary window.  Dead windows are already hidden and require no action."
         (set-window-buffer window buffer t)
       (set-window-dedicated-p window dedicated))))
 
+(defun agent-chat-view-switch-preview (history preview)
+  "Switch HISTORY to PREVIEW within one temporary view.
+Switch back to the first buffer before calling its restore function."
+  (agent-chat-view--set-preview-buffer history preview)
+  (set-window-parameter history 'agent-chat-view-preview preview)
+  (set-window-hscroll history 0)
+  (set-window-vscroll history 0))
+
 (defun agent-chat-view-preview (history preview)
   "Show PREVIEW in paired HISTORY and return a function to restore it."
   (let ((buffer (window-buffer history))
@@ -428,10 +436,7 @@ one ordinary window.  Dead windows are already hidden and require no action."
         (vscroll (window-vscroll history t))
         (previous (copy-tree (window-prev-buffers history)))
         (next (copy-sequence (window-next-buffers history))))
-    (agent-chat-view--set-preview-buffer history preview)
-    (set-window-parameter history 'agent-chat-view-preview preview)
-    (set-window-hscroll history 0)
-    (set-window-vscroll history 0)
+    (agent-chat-view-switch-preview history preview)
     (lambda ()
       (unwind-protect
           (when (and (window-live-p history)
