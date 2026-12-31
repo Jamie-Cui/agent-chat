@@ -185,6 +185,7 @@
               (unless (eq outcome 'synchronous)
                 (should (equal default-directory origin))
                 (should (eq agent-chat--session old))
+                (should-not (file-exists-p (expand-file-name ".agents" directory)))
                 (should-not (file-exists-p (expand-file-name ".agent" directory)))
                 (should-not (file-exists-p (expand-file-name ".agent-chat-history" directory))))
               (unless (memq outcome '(unsupported invalid-fork synchronous))

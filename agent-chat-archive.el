@@ -28,7 +28,8 @@
 
 (defun agent-chat-archive--roots (cwd)
   "Return the history roots in CWD in lookup order, without trailing slashes."
-  (list (expand-file-name ".agent/history/agent-chat" cwd)
+  (list (expand-file-name ".agents/history/agent-chat" cwd)
+        (expand-file-name ".agent/history/agent-chat" cwd)
         (expand-file-name ".agent-chat-history" cwd)
         ;; The intermediate layout is only for reopening existing sessions.
         (expand-file-name ".agent-chat/history" cwd)))
@@ -48,13 +49,15 @@
 (defun agent-chat-archive--session-directory (cwd key)
   "Choose a directory for session KEY in CWD without creating it.
 Keep existing sessions in place and legacy workspaces together."
-  (let* ((roots (agent-chat-archive--roots cwd))
-         (current (car roots))
-         (legacy (cadr roots))
-         (root (or (seq-find (lambda (dir) (file-directory-p (expand-file-name key dir)))
-                             roots)
-                   (and (file-directory-p legacy) (not (file-exists-p current)) legacy)
-                   current)))
+  (pcase-let* ((roots (agent-chat-archive--roots cwd))
+               (`(,current ,singular ,legacy . ,_) roots)
+               (root (or (seq-find (lambda (dir) (file-directory-p (expand-file-name key dir)))
+                                   roots)
+                         (and (file-directory-p legacy)
+                              (not (file-exists-p current))
+                              (not (file-exists-p singular))
+                              legacy)
+                         current)))
     (file-name-as-directory (expand-file-name key root))))
 
 (defun agent-chat-archive--private-directory (directory)

@@ -532,15 +532,17 @@ keeps the conversation running. The local history may be incomplete. Pending
 writes are retried on the next flush.
 
 On the first write in a new workspace, Agent Chat creates a private
-~.agent/history/agent-chat/~ directory with its own ~.gitignore~. Other
-tools can share ~.agent/~ and ~.agent/history/~. Agent Chat leaves their
+~.agents/history/agent-chat/~ directory with its own ~.gitignore~. Other
+tools can share ~.agents/~ and ~.agents/history/~. Agent Chat leaves their
 permissions, Git rules and files alone.
 
-Workspaces with only ~.agent-chat-history/~ continue to use it. If both
-layouts exist, new sessions use ~.agent/history/agent-chat/~ and existing
-sessions reopen in place. If the same session exists in both, the new
-layout takes precedence. Sessions saved under the intermediate
-~.agent-chat/history/~ layout can also reopen in place.
+New sessions use ~.agents/history/agent-chat/~ even when the workspace
+has history under ~.agent/history/agent-chat/~. Workspaces with only
+~.agent-chat-history/~ continue to use it.
+
+Existing sessions reopen in place. If the same session exists in several
+directories, Agent Chat checks ~.agents/history/agent-chat/~ first, then
+~.agent/history/agent-chat/~, ~.agent-chat-history/~ and ~.agent-chat/history/~.
 Saved handoffs refer to files by absolute path. Leave those files in place
 until you no longer need the corresponding histories.
 
